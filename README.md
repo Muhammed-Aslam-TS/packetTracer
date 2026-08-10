@@ -1,36 +1,89 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# NetSim - Interactive Network Simulator & Google Ads Integration
 
-## Getting Started
+A modern, interactive network topology simulator built with Next.js 16 (App Router), TypeScript, and Tailwind CSS.
 
-First, run the development server:
+---
+
+## 🚀 Features
+
+- **Interactive Topology Canvas**: Drag-and-drop network devices (Routers, Switches, Hubs, End Devices).
+- **Cabling & Connections**: Connect network interfaces dynamically with different cable types.
+- **Simulation Engine**: Test ping packets, view event lists, and inspect live CLI/log outputs.
+- **Subnetting Tools**: Built-in subnet calculator and network configuration panel.
+- **Google AdSense / Google Ads Integration**: Modular & responsive ad banner support.
+
+---
+
+## 📢 Google Ads Setup
+
+This project includes integrated Google AdSense / Google Ads support (`adsbygoogle`).
+
+### 1. Environment Configuration
+Create or update `.env.local` in the root directory:
+
+```env
+NEXT_PUBLIC_GOOGLE_ADS_CLIENT_ID=ca-pub-7023262925771934
+```
+
+### 2. Google Ads Component Usage
+
+Import and use the reusable `<GoogleAdBanner />` component anywhere in your app:
+
+```tsx
+import GoogleAdBanner from "@/components/GoogleAdBanner";
+
+export default function Page() {
+  return (
+    <div>
+      {/* Sidebar Ad Unit */}
+      <GoogleAdBanner 
+        adSlot="9662663753" 
+        adFormat="auto"
+        fullWidthResponsive={true} 
+      />
+    </div>
+  );
+}
+```
+
+### 3. Google Ads Component Props
+
+| Prop | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `adSlot` | `string` | `"9662663753"` | Google Ads slot ID created in AdSense console |
+| `adFormat` | `"auto" \| "fluid" \| "rectangle" \| "vertical" \| "horizontal"` | `"auto"` | Format of the ad unit |
+| `fullWidthResponsive` | `boolean` | `true` | Enable full-width responsive ad sizes |
+| `className` | `string` | `""` | Additional Tailwind CSS classes |
+| `style` | `React.CSSProperties` | `{ display: "block", width: "100%", height: "90px" }` | Custom element styles |
+
+---
+
+## 🛠️ Development & Installation
+
+First, install the dependencies:
+
+```bash
+npm install
+```
+
+Run the development server:
 
 ```bash
 npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Open [http://localhost:3000](http://localhost:3000) with your browser to launch the simulator.
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+---
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+## 💡 Google AdSense Testing & Production Notes
 
-## Learn More
+1. **Local Development (`localhost`)**:
+   - Google AdSense **does not serve live ad creatives on `localhost`** or unapproved domain names.
+   - In development mode, the component renders a styled fallback placeholder showing your slot ID (`Google Ads Slot: 9662663753`).
 
-To learn more about Next.js, take a look at the following resources:
-
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
-
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
-
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+2. **Going Live**:
+   - Add your production domain name (e.g., `yourdomain.com`) to your [Google AdSense Account](https://adsense.google.com/).
+   - Once your site is reviewed and approved by Google, live ads will automatically start rendering inside the `<GoogleAdBanner />` component.
+   - Disable any local ad-blocker extensions when testing.
+"# packetTracer" 
