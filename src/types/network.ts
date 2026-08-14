@@ -32,6 +32,7 @@ export interface DeviceInterface {
     deviceId: string;
     interfaceId: string;
   } | null;
+  description?: string;
   // Switchport Properties
   portMode?: 'access' | 'trunk';
   accessVlan?: number;
@@ -141,6 +142,7 @@ export interface Cable {
   toInterfaceId: string;
   type: CableType;
   status: 'up' | 'down';
+  controlPoint?: { x: number; y: number };
 }
 
 export type PacketType = 

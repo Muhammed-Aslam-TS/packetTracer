@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useEffect, useRef, useState } from "react";
+import { usePathname } from "next/navigation";
 
 declare global {
   interface Window {
@@ -14,6 +15,8 @@ interface GoogleAdBannerProps {
   fullWidthResponsive?: boolean;
   className?: string;
   style?: React.CSSProperties;
+  /** Pass a key or dependency array to force re-rendering dynamic ads on navigation or state change */
+  refreshKey?: string | number;
 }
 
 export default function GoogleAdBanner({
@@ -22,36 +25,47 @@ export default function GoogleAdBanner({
   fullWidthResponsive = true,
   className = "",
   style = { display: "block", width: "100%", height: "90px" },
+  refreshKey,
 }: GoogleAdBannerProps) {
-  const clientId = process.env.NEXT_PUBLIC_GOOGLE_ADS_CLIENT_ID;
+  const pathname = usePathname();
+  const clientId = process.env.NEXT_PUBLIC_GOOGLE_ADS_CLIENT_ID || "ca-pub-7023262925771934";
   const containerRef = useRef<HTMLDivElement>(null);
-  const pushedRef = useRef<boolean>(false);
   const [isMounted, setIsMounted] = useState(false);
-  const [adLoaded, setAdLoaded] = useState(false);
+  const [adKey, setAdKey] = useState<string>("");
 
   useEffect(() => {
     setIsMounted(true);
   }, []);
 
+  // Update unique key when route, adSlot, or refreshKey changes to reset the ad element dynamically
   useEffect(() => {
-    if (!isMounted || !clientId || pushedRef.current) return;
+    setAdKey(`${pathname}-${adSlot}-${refreshKey || ""}-${Date.now()}`);
+  }, [pathname, adSlot, refreshKey]);
+
+  useEffect(() => {
+    if (!isMounted || !clientId || !adKey) return;
+
+    let timer: NodeJS.Timeout;
 
     const pushAd = () => {
-      if (pushedRef.current) return;
       if (containerRef.current && containerRef.current.clientWidth > 0) {
         try {
           (window.adsbygoogle = window.adsbygoogle || []).push({});
-          pushedRef.current = true;
-          setAdLoaded(true);
         } catch (err) {
-          console.error("GoogleAdBanner error:", err);
+          console.error("GoogleAdBanner dynamic push error:", err);
         }
+      } else {
+        // If container width is 0 during initial load/transition, retry shortly
+        timer = setTimeout(pushAd, 200);
       }
     };
 
-    const timeout = setTimeout(pushAd, 150);
-    return () => clearTimeout(timeout);
-  }, [isMounted, clientId]);
+    timer = setTimeout(pushAd, 150);
+
+    return () => {
+      if (timer) clearTimeout(timer);
+    };
+  }, [isMounted, clientId, adKey]);
 
   if (!isMounted) {
     return null;
@@ -60,21 +74,23 @@ export default function GoogleAdBanner({
   return (
     <div
       ref={containerRef}
-      className={`w-full min-h-[90px] my-2 flex flex-col justify-center items-center overflow-hidden border border-dashed border-slate-300 rounded-xl bg-slate-50 relative p-1 ${className}`}
+      className={`w-full min-h-[70px] sm:min-h-[90px] my-2 flex flex-col justify-center items-center overflow-hidden border border-dashed border-slate-300/80 rounded-xl bg-slate-50/80 relative p-1 transition-all ${className}`}
       suppressHydrationWarning
     >
       <ins
-        className="adsbygoogle w-full"
+        key={adKey}
+        className="adsbygoogle w-full block"
         style={style}
-        data-ad-client={clientId || "ca-pub-7023262925771934"}
+        data-ad-client={clientId}
         data-ad-slot={adSlot}
         data-ad-format={adFormat}
         data-full-width-responsive={fullWidthResponsive ? "true" : "false"}
       />
       {/* Dev & Unapproved domain info indicator */}
-      <span className="text-[9px] text-slate-400 font-mono mt-0.5 pointer-events-none select-none">
+      <span className="text-[8.5px] sm:text-[9px] text-slate-400 font-mono mt-0.5 pointer-events-none select-none">
         Google Ads Slot: {adSlot}
       </span>
     </div>
   );
 }
+

@@ -86,7 +86,7 @@ export function calculateNetworkPath(
   }
 
   if (srcDev.id === targetDev.id) {
-    return { path: [], error: 'Source and destination are the same device' };
+    return { path: [{ deviceId: srcDev.id, interfaceId: srcDev.interfaces[0]?.id || 'loopback' }], targetDev: srcDev };
   }
 
   // Check if source has connected active links

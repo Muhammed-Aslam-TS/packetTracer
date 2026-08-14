@@ -92,3 +92,47 @@ export function getNetworkAddress(ip: string, mask: string): string {
   return longToIp((long1 & maskLong) >>> 0);
 }
 
+export interface SubnetDivisionItem {
+  id: number;
+  networkAddress: string;
+  cidrPrefix: number;
+  subnetMask: string;
+  usableRange: string;
+  broadcastAddress: string;
+  usableHosts: number;
+}
+
+// Divide a base network into smaller subnets of a target CIDR
+export function divideSubnetNetwork(
+  baseIp: string,
+  baseCidr: number,
+  newCidr: number
+): SubnetDivisionItem[] {
+  if (newCidr <= baseCidr || newCidr > 32) return [];
+
+  const baseNetworkLong = ipToLong(getNetworkAddress(baseIp, cidrToMask(baseCidr)));
+  const numSubnets = Math.pow(2, newCidr - baseCidr);
+  const subnetSize = Math.pow(2, 32 - newCidr);
+
+  const results: SubnetDivisionItem[] = [];
+  const count = Math.min(numSubnets, 256);
+
+  for (let i = 0; i < count; i++) {
+    const netLong = (baseNetworkLong + i * subnetSize) >>> 0;
+    const calc = calculateSubnet(longToIp(netLong), newCidr);
+
+    results.push({
+      id: i + 1,
+      networkAddress: calc.networkAddress,
+      cidrPrefix: newCidr,
+      subnetMask: calc.subnetMask,
+      usableRange: `${calc.firstUsableIp} - ${calc.lastUsableIp}`,
+      broadcastAddress: calc.broadcastAddress,
+      usableHosts: calc.usableHosts
+    });
+  }
+
+  return results;
+}
+
+

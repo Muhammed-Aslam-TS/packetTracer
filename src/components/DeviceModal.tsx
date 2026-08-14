@@ -22,7 +22,10 @@ import {
   Wifi,
   Network,
   Radio,
-  Sliders
+  Sliders,
+  Download,
+  Upload,
+  FileText
 } from 'lucide-react';
 import { processCiscoCLICommand, getPrompt } from '@/lib/simulation/CiscoCLI';
 
@@ -43,7 +46,35 @@ export const DeviceModal: React.FC<DeviceModalProps> = ({
   onUpdateDevice,
   onTriggerPing
 }) => {
-  const [activeTab, setActiveTab] = useState<'physical' | 'config' | 'cli' | 'desktop' | 'services' | 'ap'>('config');
+  const [activeTab, setActiveTab] = useState<'physical' | 'config' | 'cli' | 'split' | 'desktop' | 'services' | 'ap'>('config');
+
+  // Interface Edit State
+  const [selectedIfaceId, setSelectedIfaceId] = useState<string>(device.interfaces[0]?.id || '');
+
+  // Normalize Switch Interface names to GigabitEthernet (gi0/X) for consistency across Config GUI & CLI
+  useEffect(() => {
+    if (device.type === 'switch') {
+      const needsNormalization = device.interfaces.some(i => i.id.startsWith('fa0/'));
+      if (needsNormalization) {
+        if (selectedIfaceId.startsWith('fa0/')) {
+          setSelectedIfaceId(prev => prev.replace('fa0/', 'gi0/'));
+        }
+        const normalizedInterfaces = device.interfaces.map(i => {
+          if (i.id.startsWith('fa0/')) {
+            const num = i.id.replace('fa0/', '');
+            return {
+              ...i,
+              id: `gi0/${num}`,
+              name: `GigabitEthernet0/${num}`,
+              type: 'GigabitEthernet' as const
+            };
+          }
+          return i;
+        });
+        onUpdateDevice({ ...device, interfaces: normalizedInterfaces });
+      }
+    }
+  }, [device.id, selectedIfaceId]);
   
   // CLI State & Auto Scroll Ref
   const cliInputRef = useRef<HTMLInputElement>(null);
@@ -126,11 +157,10 @@ export const DeviceModal: React.FC<DeviceModalProps> = ({
   // Switch VLAN State
   const [vlans, setVlans] = useState<VLANEntry[]>(
     device.vlans || [
-      { id: 1, name: 'default', ports: device.interfaces.map(i => i.id) },
-      { id: 10, name: 'VLAN0010_STAFF', ports: [] },
-      { id: 20, name: 'VLAN0020_GUEST', ports: [] }
+      { id: 1, name: 'default', ports: device.interfaces.map(i => i.id) }
     ]
   );
+  const configuredVlans = (vlans || []).filter(v => vlans.length === 1 || v.id !== 1);
   const [newVlanId, setNewVlanId] = useState<number>(30);
   const [newVlanName, setNewVlanName] = useState<string>('VLAN0030_IOT');
 
@@ -147,8 +177,38 @@ export const DeviceModal: React.FC<DeviceModalProps> = ({
   const [newDomain, setNewDomain] = useState('');
   const [newDomainIp, setNewDomainIp] = useState('');
 
-  // Interface Edit State
-  const [selectedIfaceId, setSelectedIfaceId] = useState<string>(device.interfaces[0]?.id || '');
+  // Export Running Config Backup File (.cfg)
+  const handleExportConfigBackup = () => {
+    const result = processCiscoCLICommand(device, 'show running-config', allDevices, cables);
+    const configText = result.output.join('\n');
+    
+    const blob = new Blob([configText], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `${device.name.replace(/\s+/g, '_')}_running-config.cfg`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  };
+
+  // Import & Apply Running Config Backup File (.cfg / .txt)
+  const handleImportConfigBackup = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    const reader = new FileReader();
+    reader.onload = (event) => {
+      const content = event.target?.result as string;
+      if (content) {
+        const result = processCiscoCLICommand(device, content, allDevices, cables);
+        onUpdateDevice(result.updatedDevice);
+        alert(`Successfully imported and applied configuration backup file (${file.name}) onto ${device.name}!`);
+      }
+    };
+    reader.readAsText(file);
+  };
 
   // Handle Cisco CLI Submit
   const handleCLISubmit = (e: React.FormEvent) => {
@@ -235,11 +295,17 @@ export const DeviceModal: React.FC<DeviceModalProps> = ({
     }
   };
 
-  const selectedIface = device.interfaces.find(i => i.id === selectedIfaceId) || device.interfaces[0];
+  const selectedIface = device.interfaces.find(i => 
+    i.id === selectedIfaceId || 
+    (selectedIfaceId.startsWith('fa0/') && i.id === selectedIfaceId.replace('fa0/', 'gi0/')) ||
+    (selectedIfaceId.startsWith('gi0/') && i.id === selectedIfaceId.replace('gi0/', 'fa0/'))
+  ) || device.interfaces[0];
 
   return (
     <div className="fixed inset-0 bg-slate-950/80 backdrop-blur-md z-50 flex items-center justify-center p-4">
-      <div className="bg-slate-900 border border-slate-800 rounded-3xl w-full max-w-4xl h-[640px] shadow-2xl flex flex-col overflow-hidden">
+      <div className={`bg-slate-900 border border-slate-800 rounded-3xl w-full transition-all duration-300 shadow-2xl flex flex-col overflow-hidden ${
+        activeTab === 'split' ? 'max-w-7xl h-[720px]' : 'max-w-4xl h-[640px]'
+      }`}>
         {/* Modal Header */}
         <div className="h-14 bg-slate-950 px-6 border-b border-slate-800 flex items-center justify-between">
           <div className="flex items-center space-x-3">
@@ -285,6 +351,17 @@ export const DeviceModal: React.FC<DeviceModalProps> = ({
             >
               <Terminal className="w-3.5 h-3.5" />
               <span>CLI Terminal</span>
+            </button>
+
+            <button
+              onClick={() => setActiveTab('split')}
+              className={`px-3 py-1 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all ${
+                activeTab === 'split' ? 'bg-indigo-600 text-white shadow ring-2 ring-indigo-400/50' : 'text-slate-400 hover:text-slate-200'
+              }`}
+              title="Open Config GUI and CLI Terminal Side-by-Side"
+            >
+              <Sliders className="w-3.5 h-3.5 text-cyan-400" />
+              <span>⚡ Split View (GUI + CLI)</span>
             </button>
 
             {(device.type === 'pc' || device.type === 'laptop') && (
@@ -572,6 +649,41 @@ export const DeviceModal: React.FC<DeviceModalProps> = ({
                           </div>
                         </>
                       )}
+
+                      {/* Configuration Backup & Restore Section */}
+                      <div className="pt-4 border-t border-slate-800 space-y-3">
+                        <div className="flex items-center justify-between">
+                          <h4 className="text-xs font-bold text-slate-300 uppercase tracking-wider flex items-center gap-1.5">
+                            <FileText className="w-4 h-4 text-cyan-400" />
+                            Configuration File Backup & Restore
+                          </h4>
+                          <span className="text-[10px] text-slate-500 font-mono">Cisco IOS .cfg / .txt</span>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          {/* Export Backup Button */}
+                          <button
+                            type="button"
+                            onClick={handleExportConfigBackup}
+                            className="flex items-center justify-center space-x-2 bg-slate-900 hover:bg-slate-800 border border-slate-800 hover:border-cyan-500/50 rounded-xl p-3 transition-all text-xs font-semibold text-cyan-300 hover:text-white shadow-lg cursor-pointer"
+                          >
+                            <Download className="w-4 h-4 text-cyan-400" />
+                            <span>Export Config (.cfg)</span>
+                          </button>
+
+                          {/* Import Backup Button */}
+                          <label className="flex items-center justify-center space-x-2 bg-indigo-950/60 hover:bg-indigo-900/80 border border-indigo-500/40 hover:border-indigo-400 rounded-xl p-3 transition-all text-xs font-semibold text-indigo-200 hover:text-white shadow-lg cursor-pointer">
+                            <Upload className="w-4 h-4 text-indigo-400" />
+                            <span>Load Config Backup</span>
+                            <input
+                              type="file"
+                              accept=".cfg,.txt,.log,.conf"
+                              onChange={handleImportConfigBackup}
+                              className="hidden"
+                            />
+                          </label>
+                        </div>
+                      </div>
                     </div>
                   </div>
                 ) : selectedIfaceId === 'STP' ? (
@@ -650,7 +762,7 @@ export const DeviceModal: React.FC<DeviceModalProps> = ({
                       <button
                         onClick={() => {
                           if (!newVlanId || !newVlanName) return;
-                          const updated = [...vlans, { id: newVlanId, name: newVlanName, ports: [], sviIp: `192.168.${newVlanId}.1`, sviSubnetMask: '255.255.255.0', sviStatus: 'up' as const }];
+                          const updated = [...vlans, { id: newVlanId, name: newVlanName, ports: [], sviIp: '', sviSubnetMask: '255.255.255.0', sviStatus: 'up' as const }];
                           setVlans(updated);
                           onUpdateDevice({ ...device, vlans: updated });
                           setNewVlanId(newVlanId + 10);
@@ -692,7 +804,7 @@ export const DeviceModal: React.FC<DeviceModalProps> = ({
                               <input
                                 type="text"
                                 value={v.sviIp || ''}
-                                placeholder="192.168.10.1"
+                                placeholder="unassigned (e.g. 192.168.1.1)"
                                 onChange={(e) => {
                                   const updated = vlans.map(item => item.id === v.id ? { ...item, sviIp: e.target.value } : item);
                                   setVlans(updated);
@@ -885,7 +997,7 @@ export const DeviceModal: React.FC<DeviceModalProps> = ({
                                 }}
                                 className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-emerald-400 font-mono focus:outline-none cursor-pointer"
                               >
-                                {vlans.map(v => (
+                                {configuredVlans.map(v => (
                                   <option key={v.id} value={v.id}>VLAN {v.id} ({v.name})</option>
                                 ))}
                               </select>
@@ -903,7 +1015,7 @@ export const DeviceModal: React.FC<DeviceModalProps> = ({
                                 }}
                                 className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-amber-300 font-mono focus:outline-none cursor-pointer"
                               >
-                                {vlans.map(v => (
+                                {configuredVlans.map(v => (
                                   <option key={v.id} value={v.id}>VLAN {v.id} (Untagged Native)</option>
                                 ))}
                               </select>
@@ -1022,28 +1134,50 @@ export const DeviceModal: React.FC<DeviceModalProps> = ({
                       </div>
                     )}
 
-                    <div className="space-y-3">
+                    <div className="space-y-4">
+                      {/* IP Assignment Mode (Static vs DHCP) */}
+                      <div className="flex items-center space-x-4 bg-slate-900/60 p-2.5 rounded-xl border border-slate-800">
+                        <span className="text-xs font-semibold text-slate-300">IP Configuration:</span>
+                        <label className="flex items-center space-x-1.5 cursor-pointer text-xs text-indigo-300 font-medium">
+                          <input
+                            type="radio"
+                            name={`ipMode-${selectedIface.id}`}
+                            defaultChecked={true}
+                            className="text-indigo-600 focus:ring-indigo-500"
+                          />
+                          <span>Static</span>
+                        </label>
+                        <label className="flex items-center space-x-1.5 cursor-pointer text-xs text-slate-400 font-medium">
+                          <input
+                            type="radio"
+                            name={`ipMode-${selectedIface.id}`}
+                            className="text-indigo-600 focus:ring-indigo-500"
+                          />
+                          <span>DHCP</span>
+                        </label>
+                      </div>
+
                       <div>
-                        <label className="text-xs text-slate-400 block mb-1">IP Address:</label>
+                        <label className="text-xs text-slate-400 block mb-1 font-medium">IP Address:</label>
                         <input
                           type="text"
-                          value={selectedIface.ipAddress}
+                          value={selectedIface.ipAddress || ''}
                           onChange={(e) => {
                             const updated = JSON.parse(JSON.stringify(device)) as NetworkDevice;
                             const target = updated.interfaces.find(i => i.id === selectedIface.id);
                             if (target) target.ipAddress = e.target.value;
                             onUpdateDevice(updated);
                           }}
-                          placeholder="192.168.1.1"
-                          className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-200 font-mono focus:outline-none"
+                          placeholder="192.168.1.254"
+                          className="w-full bg-slate-900 border border-slate-700/80 rounded-xl px-3 py-2 text-xs text-emerald-400 font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 transition-all shadow-inner"
                         />
                       </div>
 
                       <div>
-                        <label className="text-xs text-slate-400 block mb-1">Subnet Mask:</label>
+                        <label className="text-xs text-slate-400 block mb-1 font-medium">Subnet Mask:</label>
                         <input
                           type="text"
-                          value={selectedIface.subnetMask}
+                          value={selectedIface.subnetMask || ''}
                           onChange={(e) => {
                             const updated = JSON.parse(JSON.stringify(device)) as NetworkDevice;
                             const target = updated.interfaces.find(i => i.id === selectedIface.id);
@@ -1051,7 +1185,7 @@ export const DeviceModal: React.FC<DeviceModalProps> = ({
                             onUpdateDevice(updated);
                           }}
                           placeholder="255.255.255.0"
-                          className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-200 font-mono focus:outline-none"
+                          className="w-full bg-slate-900 border border-slate-700/80 rounded-xl px-3 py-2 text-xs text-emerald-400 font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 transition-all shadow-inner"
                         />
                       </div>
 
@@ -1154,6 +1288,206 @@ export const DeviceModal: React.FC<DeviceModalProps> = ({
                   autoFocus
                 />
               </form>
+            </div>
+          )}
+
+          {/* TAB: SPLIT VIEW (GUI + CLI SIDE-BY-SIDE) */}
+          {activeTab === 'split' && (
+            <div className="flex flex-1 overflow-hidden divide-x divide-slate-800">
+              {/* LEFT HALF: CONFIG GUI */}
+              <div className="w-1/2 p-4 flex space-x-4 overflow-hidden bg-slate-900">
+                {/* Interface Drawer */}
+                <div className="w-2/5 bg-slate-950 rounded-2xl p-2.5 border border-slate-800 space-y-1.5 overflow-y-auto">
+                  <h4 className="text-[11px] font-bold text-slate-400 uppercase tracking-wider px-2 py-0.5">
+                    Global & Ports
+                  </h4>
+                  <button
+                    onClick={() => setSelectedIfaceId('GLOBAL')}
+                    className={`w-full text-left p-2 rounded-xl text-xs font-semibold transition-all ${
+                      selectedIfaceId === 'GLOBAL' ? 'bg-indigo-600 text-white shadow' : 'text-slate-400 hover:bg-slate-900 hover:text-slate-200'
+                    }`}
+                  >
+                    ⚙️ Global Settings
+                  </button>
+                  {device.type === 'switch' && (
+                    <>
+                      <button
+                        onClick={() => setSelectedIfaceId('STP')}
+                        className={`w-full text-left p-2 rounded-xl text-xs font-semibold transition-all ${
+                          selectedIfaceId === 'STP' ? 'bg-indigo-600 text-white shadow' : 'text-slate-400 hover:bg-slate-900 hover:text-slate-200'
+                        }`}
+                      >
+                        🌳 Spanning Tree
+                      </button>
+                      <button
+                        onClick={() => setSelectedIfaceId('VLAN_MGR')}
+                        className={`w-full text-left p-2 rounded-xl text-xs font-semibold transition-all ${
+                          selectedIfaceId === 'VLAN_MGR' ? 'bg-indigo-600 text-white shadow' : 'text-slate-400 hover:bg-slate-900 hover:text-slate-200'
+                        }`}
+                      >
+                        🏷️ VLAN Manager
+                      </button>
+                    </>
+                  )}
+                  <div className="pt-1.5 border-t border-slate-800 text-[10px] font-bold text-slate-500 uppercase px-2">
+                    Ports ({device.interfaces.length})
+                  </div>
+                  {device.interfaces.map(iface => (
+                    <button
+                      key={iface.id}
+                      onClick={() => setSelectedIfaceId(iface.id)}
+                      className={`w-full text-left p-2 rounded-xl text-xs font-semibold transition-all flex items-center justify-between ${
+                        selectedIfaceId === iface.id ? 'bg-indigo-600 text-white shadow' : 'text-slate-400 hover:bg-slate-900 hover:text-slate-200'
+                      }`}
+                    >
+                      <div className="truncate">
+                        <p className="truncate text-xs font-mono">{iface.name}</p>
+                      </div>
+                      <span className={`w-2 h-2 rounded-full flex-shrink-0 ${iface.status === 'up' ? 'bg-emerald-400' : 'bg-rose-500'}`} />
+                    </button>
+                  ))}
+                </div>
+
+                {/* Edit Panel preview */}
+                <div className="w-3/5 bg-slate-950 rounded-2xl p-4 border border-slate-800 overflow-y-auto space-y-3">
+                  <h3 className="text-xs font-bold text-slate-100 border-b border-slate-800 pb-2 flex items-center justify-between">
+                    <span>{selectedIfaceId === 'GLOBAL' ? 'Global Device Settings' : selectedIfaceId === 'STP' ? 'Spanning Tree' : selectedIfaceId === 'VLAN_MGR' ? 'VLAN Manager' : `${selectedIface.name} Settings`}</span>
+                    {selectedIfaceId !== 'GLOBAL' && selectedIfaceId !== 'STP' && selectedIfaceId !== 'VLAN_MGR' && (
+                      <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${selectedIface.status === 'up' ? 'bg-emerald-950 text-emerald-400 border border-emerald-800' : 'bg-rose-950 text-rose-400 border border-rose-800'}`}>
+                        {selectedIface.status.toUpperCase()}
+                      </span>
+                    )}
+                  </h3>
+
+                  {selectedIfaceId === 'GLOBAL' ? (
+                    <div className="space-y-3 text-xs">
+                      <div>
+                        <label className="text-[11px] text-slate-400 block mb-1">Hostname:</label>
+                        <input
+                          type="text"
+                          value={device.name}
+                          onChange={(e) => onUpdateDevice({ ...device, name: e.target.value })}
+                          className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-1.5 text-xs text-slate-200 font-mono focus:outline-none"
+                        />
+                      </div>
+                      {device.type === 'switch' && (
+                        <div>
+                          <label className="text-[11px] text-slate-400 block mb-1">Switch Mode:</label>
+                          <select
+                            value={device.switchMode || 'layer2'}
+                            onChange={(e) => onUpdateDevice({ ...device, switchMode: e.target.value as any, ipRoutingEnabled: e.target.value === 'layer3' })}
+                            className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-1.5 text-xs text-indigo-300 font-mono focus:outline-none"
+                          >
+                            <option value="layer2">Layer 2 Switch</option>
+                            <option value="layer3">Layer 3 Multilayer Switch</option>
+                          </select>
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="space-y-3 text-xs">
+                      <div>
+                        <label className="text-[11px] text-slate-400 block mb-1">Switchport Mode:</label>
+                        <select
+                          value={selectedIface.portMode || 'access'}
+                          onChange={(e) => {
+                            const updated = JSON.parse(JSON.stringify(device)) as NetworkDevice;
+                            const target = updated.interfaces.find(i => i.id === selectedIface.id);
+                            if (target) target.portMode = e.target.value as any;
+                            onUpdateDevice(updated);
+                          }}
+                          className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-1.5 text-xs text-slate-200 font-mono focus:outline-none cursor-pointer"
+                        >
+                          <option value="access">Access Mode (Single VLAN)</option>
+                          <option value="trunk">Trunk Mode (Multiple VLANs)</option>
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="text-[11px] text-slate-400 block mb-1">Access VLAN:</label>
+                        <select
+                          value={selectedIface.accessVlan || 1}
+                          onChange={(e) => {
+                            const updated = JSON.parse(JSON.stringify(device)) as NetworkDevice;
+                            const target = updated.interfaces.find(i => i.id === selectedIface.id);
+                            if (target) target.accessVlan = Number(e.target.value);
+                            onUpdateDevice(updated);
+                          }}
+                          className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-1.5 text-xs text-emerald-400 font-mono focus:outline-none cursor-pointer"
+                        >
+                          {configuredVlans.map(v => (
+                            <option key={v.id} value={v.id}>VLAN {v.id} ({v.name})</option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="text-[11px] text-slate-400 block mb-1">IP Address:</label>
+                        <input
+                          type="text"
+                          value={selectedIface.ipAddress || ''}
+                          onChange={(e) => {
+                            const updated = JSON.parse(JSON.stringify(device)) as NetworkDevice;
+                            const target = updated.interfaces.find(i => i.id === selectedIface.id);
+                            if (target) target.ipAddress = e.target.value;
+                            onUpdateDevice(updated);
+                          }}
+                          placeholder="192.168.1.254"
+                          className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-1.5 text-xs text-emerald-400 font-mono focus:outline-none"
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* RIGHT HALF: CISCO CLI TERMINAL */}
+              <div 
+                onClick={() => cliInputRef.current?.focus()}
+                className="w-1/2 bg-black p-4 font-mono text-xs text-emerald-400 overflow-hidden flex flex-col cursor-text select-text"
+              >
+                {/* Quick CLI Shortcuts Toolbar */}
+                <div className="pb-2 border-b border-slate-900 flex items-center space-x-1.5 overflow-x-auto no-scrollbar select-none">
+                  <span className="text-[10px] text-slate-500 font-sans font-bold uppercase tracking-wider mr-1">Shortcuts:</span>
+                  {[{ label: '🔑 enable', cmd: 'enable' }, { label: '⚙️ conf t', cmd: 'conf t' }, { label: '📊 show ip int br', cmd: 'show ip int br' }, { label: '🏷️ show vlan', cmd: 'show vlan' }, { label: '💾 write', cmd: 'wr' }].map((shortcut, idx) => (
+                    <button
+                      key={idx}
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        const result = processCiscoCLICommand(device, shortcut.cmd, allDevices, cables);
+                        const newLogs = [...cliLogs, ...result.output];
+                        setCliLogs(newLogs);
+                        onUpdateDevice({ ...result.updatedDevice, cliHistory: newLogs });
+                      }}
+                      className="px-2 py-0.5 rounded bg-slate-900 hover:bg-indigo-950 text-slate-300 hover:text-indigo-300 border border-slate-800 text-[10px] font-mono transition-colors whitespace-nowrap"
+                    >
+                      {shortcut.label}
+                    </button>
+                  ))}
+                </div>
+
+                {/* Terminal Logs */}
+                <div ref={cliScrollRef} className="flex-1 overflow-y-auto space-y-1 py-2 pr-2 no-scrollbar">
+                  {cliLogs.map((line, idx) => (
+                    <div key={idx} className="whitespace-pre-wrap leading-relaxed">{line}</div>
+                  ))}
+                </div>
+
+                {/* Terminal Prompt Input Form */}
+                <form onSubmit={handleCLISubmit} className="flex items-center space-x-2 pt-2 border-t border-slate-900">
+                  <span className="text-emerald-500 font-bold select-none">{getPrompt(device)}</span>
+                  <input
+                    ref={cliInputRef}
+                    type="text"
+                    value={cliInput}
+                    onChange={(e) => setCliInput(e.target.value)}
+                    placeholder="Type Cisco command..."
+                    className="flex-1 bg-transparent text-emerald-300 focus:outline-none font-mono text-xs"
+                    autoFocus
+                  />
+                </form>
+              </div>
             </div>
           )}
 
@@ -1332,7 +1666,7 @@ export const DeviceModal: React.FC<DeviceModalProps> = ({
                 </div>
 
                 <div>
-                  <label className="text-xs text-slate-400 block mb-1">Wireless Channel:</label>
+                  <label className="text-xs text-slate-400 block mb-1">Wireless Channel & Band:</label>
                   <select
                     value={apConfig.channel}
                     onChange={(e) => {
@@ -1340,11 +1674,25 @@ export const DeviceModal: React.FC<DeviceModalProps> = ({
                       setApConfig(updated);
                       onUpdateDevice({ ...device, apConfig: updated });
                     }}
-                    className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-200 font-mono focus:outline-none cursor-pointer"
+                    className="w-full bg-slate-900 border border-slate-700/80 rounded-xl px-3 py-2 text-xs text-indigo-300 font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500 cursor-pointer"
                   >
-                    {[1, 6, 11].map(ch => (
-                      <option key={ch} value={ch}>Channel {ch} (2.4GHz)</option>
-                    ))}
+                    <optgroup label="2.4 GHz Standard Channels">
+                      <option value={1}>Channel 1 (2.4GHz)</option>
+                      <option value={6}>Channel 6 (2.4GHz)</option>
+                      <option value={11}>Channel 11 (2.4GHz)</option>
+                    </optgroup>
+                    <optgroup label="5.0 GHz High Speed Channels">
+                      <option value={36}>Channel 36 (5.0GHz - UNII-1)</option>
+                      <option value={40}>Channel 40 (5.0GHz - UNII-1)</option>
+                      <option value={44}>Channel 44 (5.0GHz - UNII-1)</option>
+                      <option value={48}>Channel 48 (5.0GHz - UNII-1)</option>
+                    </optgroup>
+                    <optgroup label="5.4 GHz / 5.8 GHz High Capacity Channels">
+                      <option value={149}>Channel 149 (5.4GHz / 5.8GHz - UNII-3)</option>
+                      <option value={153}>Channel 153 (5.4GHz / 5.8GHz - UNII-3)</option>
+                      <option value={157}>Channel 157 (5.4GHz / 5.8GHz - UNII-3)</option>
+                      <option value={161}>Channel 161 (5.4GHz / 5.8GHz - UNII-3)</option>
+                    </optgroup>
                   </select>
                 </div>
 

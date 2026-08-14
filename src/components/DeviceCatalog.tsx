@@ -66,7 +66,9 @@ const CATEGORIES: { id: string; label: string; items: CatalogItem[] }[] = [
       { category: 'devices', type: 'switch', name: 'Cisco 3560', model: '3560 L3 Switch [Layer 3]', icon: Network, color: 'from-emerald-600 to-teal-800', desc: '24-Port Layer 3 Multilayer Switch with SVI Routing' },
       { category: 'devices', type: 'switch', name: 'Cisco 3650', model: '3650 Catalyst [Layer 3]', icon: Network, color: 'from-teal-600 to-cyan-700', desc: 'Gigabit Layer 3 Multilayer Switch' },
       { category: 'devices', type: 'switch', name: 'Cisco 2950', model: '2950-24 Switch [Layer 2]', icon: Network, color: 'from-blue-600 to-cyan-700', desc: '24-Port FastEthernet Layer 2 Switch' },
-      { category: 'devices', type: 'switch', name: 'PT-Switch', model: 'PT-Generic [Layer 2]', icon: Network, color: 'from-indigo-600 to-blue-700', desc: '8-Port Generic Layer 2 Switch' },
+      { category: 'devices', type: 'switch', name: '3-Port Unmanaged', model: '3-Port Unmanaged Switch', icon: Network, color: 'from-sky-500 to-blue-600', desc: '3-Port Plug-and-Play Unmanaged Desktop Switch' },
+      { category: 'devices', type: 'switch', name: '5-Port Unmanaged', model: '5-Port Unmanaged Switch', icon: Network, color: 'from-teal-500 to-emerald-600', desc: '5-Port Gigabit Unmanaged Desktop Switch' },
+      { category: 'devices', type: 'switch', name: '8-Port Unmanaged', model: '8-Port Unmanaged Switch', icon: Network, color: 'from-indigo-500 to-cyan-600', desc: '8-Port Unmanaged Compact Switch' },
       { category: 'devices', type: 'switch', name: 'IE-3000', model: 'IE-3000 Industrial [Layer 2]', icon: Network, color: 'from-sky-600 to-teal-700', desc: '8-Port Industrial Ethernet Switch' },
       { category: 'devices', type: 'hub', name: 'Generic Hub', model: 'Multi-port Hub [Layer 1]', icon: Cpu, color: 'from-slate-600 to-slate-800', desc: 'Ethernet Broadcast Hub' },
     ]

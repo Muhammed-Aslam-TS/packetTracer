@@ -7,6 +7,54 @@ export interface CLIResult {
   clearTerminal?: boolean;
 }
 
+function parseVlanList(rawStr: string): number[] {
+  const vlanIds = new Set<number>();
+  const tokens = rawStr.split(',');
+  for (const token of tokens) {
+    const trimmed = token.trim();
+    if (trimmed.includes('-')) {
+      const [start, end] = trimmed.split('-').map(s => parseInt(s.trim(), 10));
+      if (!isNaN(start) && !isNaN(end)) {
+        for (let i = Math.min(start, end); i <= Math.max(start, end); i++) {
+          vlanIds.add(i);
+        }
+      }
+    } else {
+      const val = parseInt(trimmed, 10);
+      if (!isNaN(val)) {
+        vlanIds.add(val);
+      }
+    }
+  }
+  return Array.from(vlanIds).sort((a, b) => a - b);
+}
+
+function formatVlanList(vlans: number[]): string {
+  if (!vlans || vlans.length === 0) return 'none';
+  const sorted = [...vlans].sort((a, b) => a - b);
+  const ranges: string[] = [];
+  let start = sorted[0];
+  let prev = start;
+
+  for (let i = 1; i <= sorted.length; i++) {
+    const curr = sorted[i];
+    if (curr === prev + 1) {
+      prev = curr;
+    } else {
+      if (start === prev) {
+        ranges.push(`${start}`);
+      } else if (prev === start + 1) {
+        ranges.push(`${start},${prev}`);
+      } else {
+        ranges.push(`${start}-${prev}`);
+      }
+      start = curr;
+      prev = curr;
+    }
+  }
+  return ranges.join(',');
+}
+
 export function processCiscoCLICommand(
   device: NetworkDevice,
   rawCmd: string,
@@ -14,13 +62,36 @@ export function processCiscoCLICommand(
   cables: Cable[]
 ): CLIResult {
   const cmd = rawCmd.trim();
-  const lowerCmd = cmd.toLowerCase();
-  const logs: string[] = [`${getPrompt(device)}${cmd}`];
   let dev = { ...device, routingTable: [...device.routingTable], arpTable: [...device.arpTable] };
 
   if (!cmd) {
     return { updatedDevice: dev, output: [] };
   }
+
+  // Handle multiline or prompt-prefixed copy-pasted command strings
+  if (rawCmd.includes('\n') || rawCmd.includes('#') || rawCmd.includes('(config)')) {
+    const lines = rawCmd
+      .split(/\n|(?=SW\d+)|(?=Router)/g)
+      .map(line => line.replace(/^[A-Za-z0-9_-]+(\([a-z-]+\))?[>#]\s*/, '').trim())
+      .filter(line => line && !line.startsWith('!'));
+
+    if (lines.length > 1 || (lines.length === 1 && lines[0] !== rawCmd)) {
+      let currentLogs: string[] = [];
+      let currentDev = dev;
+
+      for (const singleLine of lines) {
+        if (!singleLine) continue;
+        const res = processCiscoCLICommand(currentDev, singleLine, allDevices, cables);
+        currentDev = res.updatedDevice;
+        currentLogs.push(...res.output);
+      }
+
+      return { updatedDevice: currentDev, output: currentLogs };
+    }
+  }
+
+  const lowerCmd = cmd.toLowerCase();
+  const logs: string[] = [`${getPrompt(device)}${cmd}`];
 
   // Clear Terminal Command
   if (lowerCmd === 'cls' || lowerCmd === 'clear') {
@@ -52,15 +123,28 @@ export function processCiscoCLICommand(
   if (lowerCmd === '?' || lowerCmd === 'help') {
     logs.push('Cisco IOS Command Help:');
     logs.push('  enable                     - Enter Privileged EXEC mode');
-    logs.push('  configure terminal         - Enter Global Configuration mode');
-    logs.push('  interface <id>             - Enter Interface Configuration mode (e.g. int fa0/0)');
-    logs.push('  ip address <ip> <mask>     - Assign IP address to selected interface');
-    logs.push('  no shutdown                - Enable interface');
-    logs.push('  shutdown                   - Disable interface');
+    logs.push('  configure terminal / conf t- Enter Global Configuration mode');
+    logs.push('  vlan <id>                  - Create / Select VLAN (e.g. vlan 2)');
+    logs.push('  no vlan <id>               - Remove VLAN (e.g. no vlan 2, no vlan 2-5)');
+    logs.push('  name <vlan_name>           - Assign name to active VLAN');
+    logs.push('  interface <id>             - Enter Interface Configuration mode (e.g. int fa0/1, int vlan1)');
+    logs.push('  switchport mode access|trunk- Set interface port mode');
+    logs.push('  switchport access vlan <id>- Assign access VLAN to switchport');
+    logs.push('  ip address <ip> <mask>     - Assign IP address to selected interface/SVI');
+    logs.push('  no ip address              - Remove IP address from interface/SVI');
+    logs.push('  no shutdown / shutdown    - Enable / Disable interface');
+    logs.push('  ip routing / no ip routing - Enable / Disable L3 IP Routing');
     logs.push('  ip route <net> <mask> <hop>- Add static route entry');
+    logs.push('  hostname <name>            - Set switch/router hostname');
+    logs.push('  show vlan / show vlan brief- Display configured VLAN summary');
     logs.push('  show ip interface brief    - Display interface status summary');
+    logs.push('  show interfaces status     - Display interface switchport modes');
+    logs.push('  show running-config / sh run- Display running configuration');
+    logs.push('  show version               - Display device hardware/software info');
     logs.push('  show ip route              - Display routing table');
     logs.push('  show arp                   - Display ARP table');
+    logs.push('  spanning-tree portfast     - Enable STP PortFast for instant edge port forwarding');
+    logs.push('  spanning-tree bpduguard    - Enable BPDU Guard protection');
     logs.push('  ping <ip>                  - Send ICMP echo requests to destination IP');
     logs.push('  traceroute <ip>            - Trace route path to destination IP');
     logs.push('  exit / end                 - Navigate back CLI mode');
@@ -115,29 +199,76 @@ export function processCiscoCLICommand(
     return { updatedDevice: dev, output: logs };
   }
 
-  // Interface Selection
+  // Interface Selection (Physical, SVI like "interface vlan 1", or Range like "interface range fa0/1-24")
   if (lowerCmd.startsWith('interface ') || lowerCmd.startsWith('int ')) {
-    if (dev.cliMode !== 'config' && dev.cliMode !== 'interface') {
-      logs.push('% Command allowed only in global configuration mode');
+    if (dev.cliMode === 'privileged' || dev.cliMode === 'user') {
+      dev.cliMode = 'config';
+    }
+    const parts = cmd.split(' ').filter(Boolean);
+    const query = parts.slice(1).join(' ').toLowerCase().trim();
+
+    // Check Interface Range (e.g. "interface range fa0/1 - 24", "int range fa0/1-10")
+    if (query.startsWith('range')) {
+      dev.cliMode = 'interface';
+      dev.selectedInterfaceForConfig = 'range_all';
+      logs.push(`Configuring Interface Range ${query.replace('range', '').trim()}`);
       return { updatedDevice: dev, output: logs };
     }
-    const parts = cmd.split(' ');
-    const ifaceQuery = parts[1]?.toLowerCase() || '';
 
-    const matchedIface = dev.interfaces.find(i => 
-      i.id.toLowerCase() === ifaceQuery ||
-      i.name.toLowerCase() === ifaceQuery ||
-      i.name.toLowerCase().replace('/', '') === ifaceQuery ||
-      (ifaceQuery.startsWith('fa') && i.id.startsWith('fa')) ||
-      (ifaceQuery.startsWith('gi') && i.id.startsWith('gi'))
-    );
+    // Check VLAN SVI (e.g. "interface vlan 1", "int vlan 30", "int v1", "interface vlan1")
+    if (/^(vlan|vl|v)\s*\d+$/i.test(query)) {
+      const vlanId = parseInt(query.replace(/^(vlan|vl|v)\s*/i, ''), 10);
+      if (!isNaN(vlanId)) {
+        dev.cliMode = 'interface';
+        dev.selectedInterfaceForConfig = `vlan${vlanId}`;
+
+        // Ensure VLAN entry exists in device.vlans
+        const currentVlans = dev.vlans || [{ id: 1, name: 'default', ports: [] }];
+        if (!currentVlans.some(v => v.id === vlanId)) {
+          currentVlans.push({
+            id: vlanId,
+            name: `VLAN${vlanId.toString().padStart(4, '0')}`,
+            ports: [],
+            sviIp: undefined,
+            sviSubnetMask: '255.255.255.0',
+            sviStatus: 'up'
+          });
+          dev.vlans = currentVlans;
+        }
+
+        logs.push(`Configuring Vlan${vlanId} SVI interface`);
+        return { updatedDevice: dev, output: logs };
+      }
+    }
+
+    // Check Physical Interfaces (Flexible matching for f0/1, fa0/1, fast0/1, fastethernet0/1, g0/0/0, 0/1)
+    const cleanQuery = query.replace(/\s+/g, '').toLowerCase();
+
+    const matchedIface = dev.interfaces.find(i => {
+      const idLow = i.id.toLowerCase().replace(/\s+/g, '');
+      const nameLow = i.name.toLowerCase().replace(/\s+/g, '');
+
+      const iNum = idLow.replace(/^[a-z]+/i, '');
+      const qNum = cleanQuery.replace(/^[a-z]+/i, '');
+
+      return (
+        cleanQuery === idLow ||
+        cleanQuery === nameLow ||
+        cleanQuery === idLow.replace('/', '') ||
+        cleanQuery === nameLow.replace('/', '') ||
+        (cleanQuery.startsWith('f') && idLow.startsWith('fa') && qNum === iNum) ||
+        (cleanQuery.startsWith('g') && idLow.startsWith('gi') && qNum === iNum) ||
+        (cleanQuery.startsWith('s') && idLow.startsWith('se') && qNum === iNum) ||
+        (qNum && qNum === iNum)
+      );
+    });
 
     if (matchedIface) {
       dev.cliMode = 'interface';
       dev.selectedInterfaceForConfig = matchedIface.id;
       logs.push(`Configuring interface ${matchedIface.name}`);
     } else {
-      logs.push(`% Invalid interface name. Available: ${dev.interfaces.map(i => i.name).join(', ')}`);
+      logs.push(`% Invalid interface name. Available: ${dev.interfaces.map(i => i.name).join(', ')}, Vlan<id>`);
     }
     return { updatedDevice: dev, output: logs };
   }
@@ -158,14 +289,46 @@ export function processCiscoCLICommand(
       return { updatedDevice: dev, output: logs };
     }
 
-    dev.interfaces = dev.interfaces.map(iface => {
-      if (iface.id === dev.selectedInterfaceForConfig) {
-        return { ...iface, ipAddress: ip, subnetMask: mask };
-      }
-      return iface;
-    });
+    if (dev.selectedInterfaceForConfig.startsWith('vlan')) {
+      const vId = parseInt(dev.selectedInterfaceForConfig.replace('vlan', ''), 10);
+      dev.vlans = (dev.vlans || []).map(v => 
+        v.id === vId ? { ...v, sviIp: ip, sviSubnetMask: mask, sviStatus: 'up' } : v
+      );
+    } else {
+      dev.interfaces = dev.interfaces.map(iface => {
+        if (iface.id === dev.selectedInterfaceForConfig) {
+          return { ...iface, ipAddress: ip, subnetMask: mask };
+        }
+        return iface;
+      });
+    }
 
     logs.push(`Assigned IP ${ip} ${mask} to interface ${dev.selectedInterfaceForConfig}`);
+    return { updatedDevice: dev, output: logs };
+  }
+
+  // Interface No IP Address configuration
+  if (lowerCmd === 'no ip address' || lowerCmd === 'no ip addr') {
+    if (dev.cliMode !== 'interface' || !dev.selectedInterfaceForConfig) {
+      logs.push('% Select an interface first using "interface <name>"');
+      return { updatedDevice: dev, output: logs };
+    }
+
+    if (dev.selectedInterfaceForConfig.startsWith('vlan')) {
+      const vId = parseInt(dev.selectedInterfaceForConfig.replace('vlan', ''), 10);
+      dev.vlans = (dev.vlans || []).map(v => 
+        v.id === vId ? { ...v, sviIp: undefined } : v
+      );
+    } else {
+      dev.interfaces = dev.interfaces.map(iface => {
+        if (iface.id === dev.selectedInterfaceForConfig) {
+          return { ...iface, ipAddress: '', subnetMask: '' };
+        }
+        return iface;
+      });
+    }
+
+    logs.push(`% IP address unassigned from interface ${dev.selectedInterfaceForConfig}`);
     return { updatedDevice: dev, output: logs };
   }
 
@@ -175,9 +338,14 @@ export function processCiscoCLICommand(
       logs.push('% Select an interface first using "interface <name>"');
       return { updatedDevice: dev, output: logs };
     }
-    dev.interfaces = dev.interfaces.map(i => 
-      i.id === dev.selectedInterfaceForConfig ? { ...i, status: 'up' } : i
-    );
+    if (dev.selectedInterfaceForConfig.startsWith('vlan')) {
+      const vId = parseInt(dev.selectedInterfaceForConfig.replace('vlan', ''), 10);
+      dev.vlans = (dev.vlans || []).map(v => v.id === vId ? { ...v, sviStatus: 'up' } : v);
+    } else {
+      dev.interfaces = dev.interfaces.map(i => 
+        i.id === dev.selectedInterfaceForConfig ? { ...i, status: 'up' } : i
+      );
+    }
     logs.push(`% Interface ${dev.selectedInterfaceForConfig}, changed state to UP`);
     return { updatedDevice: dev, output: logs };
   }
@@ -187,10 +355,51 @@ export function processCiscoCLICommand(
       logs.push('% Select an interface first using "interface <name>"');
       return { updatedDevice: dev, output: logs };
     }
-    dev.interfaces = dev.interfaces.map(i => 
-      i.id === dev.selectedInterfaceForConfig ? { ...i, status: 'down' } : i
-    );
+    if (dev.selectedInterfaceForConfig.startsWith('vlan')) {
+      const vId = parseInt(dev.selectedInterfaceForConfig.replace('vlan', ''), 10);
+      dev.vlans = (dev.vlans || []).map(v => v.id === vId ? { ...v, sviStatus: 'down' } : v);
+    } else {
+      dev.interfaces = dev.interfaces.map(i => 
+        i.id === dev.selectedInterfaceForConfig ? { ...i, status: 'down' } : i
+      );
+    }
     logs.push(`% Interface ${dev.selectedInterfaceForConfig}, changed state to DOWN`);
+    return { updatedDevice: dev, output: logs };
+  }
+
+  // Interface Description configuration (e.g. "description AP1", "desc Link to Router")
+  if (lowerCmd.startsWith('description ') || lowerCmd.startsWith('desc ')) {
+    if (dev.cliMode !== 'interface' || !dev.selectedInterfaceForConfig) {
+      logs.push('% Select an interface first using "interface <name>"');
+      return { updatedDevice: dev, output: logs };
+    }
+
+    const descText = cmd.replace(/^(description|desc)\s+/i, '').trim();
+    dev.interfaces = dev.interfaces.map(i => {
+      if (dev.selectedInterfaceForConfig === 'range_all' || i.id === dev.selectedInterfaceForConfig) {
+        return { ...i, description: descText };
+      }
+      return i;
+    });
+
+    logs.push(`% Interface ${dev.selectedInterfaceForConfig} description set to "${descText}"`);
+    return { updatedDevice: dev, output: logs };
+  }
+
+  if (lowerCmd === 'no description' || lowerCmd === 'no desc') {
+    if (dev.cliMode !== 'interface' || !dev.selectedInterfaceForConfig) {
+      logs.push('% Select an interface first using "interface <name>"');
+      return { updatedDevice: dev, output: logs };
+    }
+
+    dev.interfaces = dev.interfaces.map(i => {
+      if (dev.selectedInterfaceForConfig === 'range_all' || i.id === dev.selectedInterfaceForConfig) {
+        return { ...i, description: undefined };
+      }
+      return i;
+    });
+
+    logs.push(`% Interface ${dev.selectedInterfaceForConfig} description removed`);
     return { updatedDevice: dev, output: logs };
   }
 
@@ -226,31 +435,97 @@ export function processCiscoCLICommand(
 
   // IP Routing toggle command (L3 switch)
   if (lowerCmd === 'ip routing') {
-    if (dev.cliMode !== 'config') {
-      logs.push('% Command allowed only in global configuration mode');
-      return { updatedDevice: dev, output: logs };
-    }
+    dev.cliMode = 'config';
     dev.ipRoutingEnabled = true;
     dev.switchMode = 'layer3';
     logs.push('% IP Routing enabled on Multilayer Switch');
     return { updatedDevice: dev, output: logs };
   }
 
-  if (lowerCmd === 'no ip routing') {
-    if (dev.cliMode !== 'config') {
-      logs.push('% Command allowed only in global configuration mode');
+  // IP Default Gateway (ip default-gateway 192.168.100.1 / ip default-gw)
+  if (lowerCmd.startsWith('ip default-gateway ') || lowerCmd.startsWith('ip default-gw ')) {
+    if (dev.cliMode === 'privileged' || dev.cliMode === 'user') {
+      dev.cliMode = 'config';
+    }
+    const gatewayIp = cmd.split(' ').pop()?.trim();
+    if (!gatewayIp || !/^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(gatewayIp)) {
+      logs.push('% Invalid IP address format. Syntax: ip default-gateway <IP_ADDRESS>');
       return { updatedDevice: dev, output: logs };
     }
-    dev.ipRoutingEnabled = false;
-    logs.push('% IP Routing disabled');
+    dev.gateway = gatewayIp;
+    logs.push(`% Default Gateway set to ${gatewayIp}`);
     return { updatedDevice: dev, output: logs };
   }
 
-  // VLAN creation command (e.g. "vlan 10")
-  if (lowerCmd.startsWith('vlan ')) {
-    if (dev.cliMode !== 'config') {
-      logs.push('% Command allowed only in global configuration mode');
+  if (lowerCmd === 'no ip default-gateway' || lowerCmd === 'no ip default-gw') {
+    if (dev.cliMode === 'privileged' || dev.cliMode === 'user') {
+      dev.cliMode = 'config';
+    }
+    dev.gateway = undefined;
+    logs.push('% Default Gateway removed');
+    return { updatedDevice: dev, output: logs };
+  }
+
+  // Remove VLAN command (e.g. "no vlan 2", "no vlan 2,3", "no vlan 2-5")
+  if (lowerCmd.startsWith('no vlan ')) {
+    if (dev.cliMode === 'privileged' || dev.cliMode === 'user') {
+      dev.cliMode = 'config';
+    }
+    const rawTarget = cmd.slice(7).trim();
+    if (!rawTarget) {
+      logs.push('% Incomplete command. Syntax: no vlan <VLAN_ID>');
       return { updatedDevice: dev, output: logs };
+    }
+
+    const vlanIdsToDelete: number[] = [];
+    if (rawTarget.includes('-')) {
+      const [start, end] = rawTarget.split('-').map(s => parseInt(s.trim(), 10));
+      if (!isNaN(start) && !isNaN(end)) {
+        for (let id = Math.min(start, end); id <= Math.max(start, end); id++) {
+          vlanIdsToDelete.push(id);
+        }
+      }
+    } else if (rawTarget.includes(',')) {
+      rawTarget.split(',').forEach(s => {
+        const id = parseInt(s.trim(), 10);
+        if (!isNaN(id)) vlanIdsToDelete.push(id);
+      });
+    } else {
+      const singleId = parseInt(rawTarget, 10);
+      if (!isNaN(singleId)) vlanIdsToDelete.push(singleId);
+    }
+
+    if (vlanIdsToDelete.length === 0) {
+      logs.push('% Invalid VLAN ID');
+      return { updatedDevice: dev, output: logs };
+    }
+
+    if (vlanIdsToDelete.includes(1)) {
+      logs.push('% Default VLAN 1 cannot be deleted');
+    }
+
+    const filteredToDelete = vlanIdsToDelete.filter(id => id !== 1);
+    if (filteredToDelete.length > 0) {
+      dev.vlans = (dev.vlans || [{ id: 1, name: 'default', ports: [] }]).filter(v => !filteredToDelete.includes(v.id));
+      
+      // Reset any switchports configured on deleted VLANs back to VLAN 1
+      dev.interfaces = dev.interfaces.map(i => {
+        if (i.accessVlan && filteredToDelete.includes(i.accessVlan)) {
+          return { ...i, accessVlan: 1 };
+        }
+        return i;
+      });
+
+      logs.push(`VLAN ${filteredToDelete.join(', ')} deleted. Associated interfaces returned to VLAN 1.`);
+    }
+
+    return { updatedDevice: dev, output: logs };
+  }
+
+  // VLAN creation / selection command (e.g. "vlan 10", "vlan 2")
+  if (lowerCmd.startsWith('vlan ')) {
+    if (dev.cliMode === 'privileged' || dev.cliMode === 'user') {
+      dev.cliMode = 'config';
     }
     const vlanId = parseInt(cmd.split(' ')[1], 10);
     if (isNaN(vlanId)) {
@@ -264,16 +539,27 @@ export function processCiscoCLICommand(
         id: vlanId,
         name: `VLAN${vlanId.toString().padStart(4, '0')}`,
         ports: [],
-        sviIp: `192.168.${vlanId}.1`,
+        sviIp: undefined,
         sviSubnetMask: '255.255.255.0',
         sviStatus: 'up'
       });
       dev.vlans = currentVlans;
       logs.push(`VLAN ${vlanId} created`);
     } else {
-      logs.push(`VLAN ${vlanId} already exists`);
+      logs.push(`VLAN ${vlanId} selected`);
     }
     return { updatedDevice: dev, output: logs };
+  }
+
+  // Name VLAN command (e.g. "name VLAN0002_IOT")
+  if (lowerCmd.startsWith('name ')) {
+    const vName = cmd.split(' ')[1]?.trim();
+    if (vName && dev.vlans && dev.vlans.length > 0) {
+      const lastVlan = dev.vlans[dev.vlans.length - 1];
+      dev.vlans = dev.vlans.map(v => v.id === lastVlan.id ? { ...v, name: vName } : v);
+      logs.push(`VLAN ${lastVlan.id} name set to ${vName}`);
+      return { updatedDevice: dev, output: logs };
+    }
   }
 
   // Switchport mode access / trunk
@@ -286,7 +572,7 @@ export function processCiscoCLICommand(
     const modeType = cmd.split(' ')[2]?.toLowerCase();
     if (modeType === 'access' || modeType === 'trunk') {
       dev.interfaces = dev.interfaces.map(i => {
-        if (i.id === dev.selectedInterfaceForConfig) {
+        if (dev.selectedInterfaceForConfig === 'range_all' || i.id === dev.selectedInterfaceForConfig) {
           return { ...i, portMode: modeType };
         }
         return i;
@@ -312,7 +598,7 @@ export function processCiscoCLICommand(
     }
 
     dev.interfaces = dev.interfaces.map(i => {
-      if (i.id === dev.selectedInterfaceForConfig) {
+      if (dev.selectedInterfaceForConfig === 'range_all' || i.id === dev.selectedInterfaceForConfig) {
         return { ...i, accessVlan: vlanId };
       }
       return i;
@@ -343,6 +629,57 @@ export function processCiscoCLICommand(
     });
 
     logs.push(`% Interface ${dev.selectedInterfaceForConfig} Trunk Native VLAN set to ${vlanId}`);
+    return { updatedDevice: dev, output: logs };
+  }
+
+  // Switchport trunk allowed vlan <list|add|remove|all|none>
+  if (lowerCmd.startsWith('switchport trunk allowed vlan ')) {
+    if (dev.cliMode !== 'interface' || !dev.selectedInterfaceForConfig) {
+      logs.push('% Select an interface first using "interface <name>"');
+      return { updatedDevice: dev, output: logs };
+    }
+
+    const rawVal = cmd.slice(29).trim();
+    let action = 'set';
+    let targetStr = rawVal;
+
+    if (rawVal.toLowerCase().startsWith('add ')) {
+      action = 'add';
+      targetStr = rawVal.slice(4).trim();
+    } else if (rawVal.toLowerCase().startsWith('remove ')) {
+      action = 'remove';
+      targetStr = rawVal.slice(7).trim();
+    } else if (rawVal.toLowerCase() === 'all') {
+      action = 'all';
+    } else if (rawVal.toLowerCase() === 'none') {
+      action = 'none';
+    }
+
+    dev.interfaces = dev.interfaces.map(i => {
+      if (dev.selectedInterfaceForConfig === 'range_all' || i.id === dev.selectedInterfaceForConfig) {
+        let currentAllowed = i.allowedVlans || [];
+
+        if (action === 'all') {
+          return { ...i, allowedVlans: undefined };
+        } else if (action === 'none') {
+          return { ...i, allowedVlans: [] };
+        } else {
+          const parsed = parseVlanList(targetStr);
+          if (action === 'add') {
+            const combined = Array.from(new Set([...currentAllowed, ...parsed])).sort((a, b) => a - b);
+            return { ...i, allowedVlans: combined };
+          } else if (action === 'remove') {
+            const remaining = currentAllowed.filter(v => !parsed.includes(v));
+            return { ...i, allowedVlans: remaining };
+          } else {
+            return { ...i, allowedVlans: parsed };
+          }
+        }
+      }
+      return i;
+    });
+
+    logs.push(`% Interface ${dev.selectedInterfaceForConfig} trunk allowed VLANs updated to ${rawVal}`);
     return { updatedDevice: dev, output: logs };
   }
 
@@ -380,9 +717,181 @@ export function processCiscoCLICommand(
     return { updatedDevice: dev, output: logs };
   }
 
+  // Spanning Tree Commands (including portfast, portfast trunk, bpduguard, priority, mode)
+  if (
+    lowerCmd.startsWith('spanning-tree') || 
+    lowerCmd.startsWith('spaning-tree') || 
+    lowerCmd.startsWith('spanningtree') ||
+    lowerCmd.startsWith('span ') ||
+    lowerCmd.startsWith('sp ') ||
+    lowerCmd.includes('portfast') ||
+    lowerCmd.includes('port fast')
+  ) {
+    if (dev.cliMode === 'privileged' || dev.cliMode === 'user') {
+      dev.cliMode = 'config';
+    }
+
+    const cleanCmd = lowerCmd.replace(/[-_\s]+/g, ' ').trim();
+
+    // Interface / Global Spanning Tree PortFast
+    if (cleanCmd.includes('portfast') || cleanCmd.includes('port fast')) {
+      if (dev.cliMode === 'interface' && dev.selectedInterfaceForConfig) {
+        dev.interfaces = dev.interfaces.map(i => {
+          if (dev.selectedInterfaceForConfig === 'range_all' || i.id === dev.selectedInterfaceForConfig) {
+            return { ...i, portFastEnabled: true };
+          }
+          return i;
+        });
+
+        logs.push('%Warning: portfast should only be enabled on ports connected to a single host.');
+        logs.push(' Connecting hubs, concentrators, switches, bridges, etc... to this interface');
+        logs.push(' when portfast is enabled, can cause temporary bridging loops. Use with CAUTION');
+        logs.push('');
+        logs.push(`%Spanning tree portfast has been configured on ${dev.selectedInterfaceForConfig} but will only`);
+        logs.push(' take effect when the interface is in a non-trunking mode.');
+        return { updatedDevice: dev, output: logs };
+      } else {
+        logs.push('%Spanning tree portfast default enabled globally for all non-trunking interfaces.');
+        return { updatedDevice: dev, output: logs };
+      }
+    }
+
+    // BPDU Guard
+    if (cleanCmd.includes('bpduguard')) {
+      logs.push(`%Spanning tree BPDU Guard enabled on ${dev.selectedInterfaceForConfig || 'global configuration'}`);
+      return { updatedDevice: dev, output: logs };
+    }
+
+    // Bridge Priority
+    if (cleanCmd.includes('priority')) {
+      const match = cmd.match(/\d+/);
+      const prio = match ? parseInt(match[0], 10) : 32768;
+      dev.stpPriority = prio;
+      logs.push(`%Spanning tree bridge priority set to ${prio}`);
+      return { updatedDevice: dev, output: logs };
+    }
+
+    logs.push('%Spanning tree configuration updated');
+    return { updatedDevice: dev, output: logs };
+  }
+
+  // Erase NVRAM Startup Config (erase startup-config / write erase)
+  if (
+    lowerCmd === 'erase startup-config' ||
+    lowerCmd === 'erase startup' ||
+    lowerCmd === 'write erase' ||
+    lowerCmd === 'wr erase' ||
+    lowerCmd === 'erase nvram:'
+  ) {
+    logs.push('Erasing the nvram filesystem will remove all configuration files! Continue? [confirm]');
+    logs.push('[OK]');
+    logs.push('Erase of nvram: complete');
+    logs.push('% Configuration erased. Reload device to start with factory defaults.');
+    return { updatedDevice: dev, output: logs };
+  }
+
+  // Delete Flash VLAN Database (delete vlan.dat / delete flash:vlan.dat)
+  if (
+    lowerCmd === 'delete vlan.dat' ||
+    lowerCmd === 'delete flash:vlan.dat' ||
+    lowerCmd === 'delete flash:/vlan.dat' ||
+    lowerCmd === 'del vlan.dat' ||
+    lowerCmd === 'del flash:vlan.dat'
+  ) {
+    logs.push('Delete filename [vlan.dat]?');
+    logs.push('Delete flash:/vlan.dat? [confirm]');
+    logs.push('[OK]');
+
+    // Resets VLAN database to default VLAN 1 only, resetting switch access ports to VLAN 1
+    dev.vlans = [{ id: 1, name: 'default', ports: dev.interfaces.map(i => i.id) }];
+    dev.interfaces = dev.interfaces.map(i => ({ ...i, accessVlan: 1 }));
+
+    logs.push('% VLAN database deleted. All custom VLANs deleted (reset to VLAN 1 default).');
+    return { updatedDevice: dev, output: logs };
+  }
+
+  // Reload Device
+  if (lowerCmd === 'reload') {
+    logs.push('Proceed with reload? [confirm]');
+    logs.push('% System initialization...');
+    logs.push(`Cisco IOS Software, ${dev.model || 'C2960'} Software (UNIVERSALK9-M), Version 15.1(4)M4`);
+    logs.push('Press RETURN to get started!');
+    dev.cliMode = 'user';
+    return { updatedDevice: dev, output: logs };
+  }
+
   // Show Commands
   if (lowerCmd.startsWith('show ') || lowerCmd.startsWith('sh ')) {
-    const sub = lowerCmd.replace(/^sh(ow)?\s+/, '');
+    const sub = lowerCmd.replace(/^sh(ow)?\s+/, '').trim();
+
+    if (sub === 'version' || sub === 'ver' || sub.startsWith('version')) {
+      logs.push(`Cisco IOS Software, ${dev.model || 'C2960'} Software (UNIVERSALK9-M), Version 15.1(4)M4`);
+      logs.push(`Technical Support: http://www.cisco.com/techsupport`);
+      logs.push(`Copyright (c) 1986-2026 by Cisco Systems, Inc.`);
+      logs.push(``);
+      logs.push(`ROM: Bootstrap program is ${dev.model || 'C2960'} boot loader`);
+      logs.push(`${dev.name} uptime is 4 hours, 12 minutes`);
+      logs.push(`System returned to ROM by power-on`);
+      logs.push(`System image file is "flash:${(dev.model || 'c2960').toLowerCase()}-universal-mz.bin"`);
+      logs.push(``);
+      logs.push(`Cisco ${dev.model || 'WS-C2960-24TT-L'} processor with 131072K bytes of memory.`);
+      const faCount = dev.interfaces.filter(i => i.type === 'FastEthernet').length;
+      const giCount = dev.interfaces.filter(i => i.type === 'GigabitEthernet').length;
+      const ifaceDescParts = [];
+      if (giCount > 0) ifaceDescParts.push(`${giCount} GigabitEthernet interfaces`);
+      if (faCount > 0) ifaceDescParts.push(`${faCount} FastEthernet interfaces`);
+      logs.push(`${ifaceDescParts.join(' and ')}`);
+      logs.push(`Base ethernet MAC Address       : ${dev.interfaces[0]?.macAddress || '00:50:56:FE:F6:54'}`);
+      logs.push(`Configuration register is 0x2102`);
+      return { updatedDevice: dev, output: logs };
+    }
+
+    if (sub === 'running-config' || sub === 'run' || sub === 'running' || sub === 'startup-config' || sub === 'start') {
+      logs.push('Building configuration...');
+      logs.push('');
+      logs.push(`Current configuration : 1240 bytes`);
+      logs.push('!');
+      logs.push(`hostname ${dev.name}`);
+      logs.push('!');
+      if (dev.ipRoutingEnabled) {
+        logs.push('ip routing');
+        logs.push('!');
+      }
+      (dev.vlans || []).forEach(v => {
+        logs.push(`vlan ${v.id}`);
+        if (v.name && v.name !== `VLAN${v.id.toString().padStart(4, '0')}`) {
+          logs.push(` name ${v.name}`);
+        }
+        logs.push('!');
+      });
+      dev.interfaces.forEach(i => {
+        logs.push(`interface ${i.name}`);
+        if (i.description) logs.push(` description ${i.description}`);
+        if (i.portMode) logs.push(` switchport mode ${i.portMode}`);
+        if (i.accessVlan) logs.push(` switchport access vlan ${i.accessVlan}`);
+        if (i.nativeVlan) logs.push(` switchport trunk native vlan ${i.nativeVlan}`);
+        if (i.allowedVlans && i.allowedVlans.length > 0) logs.push(` switchport trunk allowed vlan ${formatVlanList(i.allowedVlans)}`);
+        if (i.ipAddress) logs.push(` ip address ${i.ipAddress} ${i.subnetMask || '255.255.255.0'}`);
+        else logs.push(' no ip address');
+        if (i.status === 'down') logs.push(' shutdown');
+        else logs.push(' no shutdown');
+        logs.push('!');
+      });
+      (dev.vlans || []).forEach(v => {
+        if (v.sviIp) {
+          logs.push(`interface Vlan${v.id}`);
+          logs.push(` ip address ${v.sviIp} ${v.sviSubnetMask || '255.255.255.0'}`);
+          logs.push(` no shutdown`);
+          logs.push('!');
+        }
+      });
+      if (dev.gateway) {
+        logs.push(`ip default-gateway ${dev.gateway}`);
+        logs.push('!');
+      }
+      logs.push('end');
+      return { updatedDevice: dev, output: logs };
+    }
 
     if (sub === 'vlan' || sub === 'vlan brief' || sub === 'vlan br') {
       logs.push('VLAN Name                             Status    Ports');
@@ -427,6 +936,19 @@ export function processCiscoCLICommand(
         const pDup = (i.duplex || 'auto').padEnd(7, ' ');
         const pSpd = (i.speed || 'auto').padEnd(5, ' ');
         logs.push(`${pId}${pName}${pStat}${pVlan}${pDup}${pSpd} 10/100BaseTX`);
+      });
+      return { updatedDevice: dev, output: logs };
+    }
+
+    if (sub === 'interfaces description' || sub === 'int description' || sub === 'int desc' || sub === 'interface description') {
+      logs.push('Interface                  Status         Protocol Description');
+      logs.push('-------------------------- -------------- -------- --------------------------------');
+      dev.interfaces.forEach(i => {
+        const idStr = i.id.padEnd(26, ' ');
+        const statStr = (i.status === 'up' ? 'up' : 'admin down').padEnd(14, ' ');
+        const protStr = (i.status === 'up' ? 'up' : 'down').padEnd(8, ' ');
+        const descStr = i.description || '';
+        logs.push(`${idStr} ${statStr} ${protStr} ${descStr}`);
       });
       return { updatedDevice: dev, output: logs };
     }

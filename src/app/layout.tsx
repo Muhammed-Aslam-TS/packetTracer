@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
-import Script from "next/script";
 import "./globals.css";
+import GoogleAdScript from "@/components/GoogleAdScript";
 
 const geistSans = Geist({
   variable: "--font-geist-sans",
@@ -19,8 +19,6 @@ export const metadata: Metadata = {
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {
-  const adsClientId = process.env.NEXT_PUBLIC_GOOGLE_ADS_CLIENT_ID;
-
   return (
     <html
       lang="en"
@@ -28,14 +26,7 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
       suppressHydrationWarning
     >
       <head>
-        {adsClientId && (
-          <Script
-            async
-            src={`https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=${adsClientId}`}
-            crossOrigin="anonymous"
-            strategy="afterInteractive"
-          />
-        )}
+        <GoogleAdScript />
       </head>
       <body className="min-h-full flex flex-col" suppressHydrationWarning>
         {children}
@@ -43,3 +34,4 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
     </html>
   );
 }
+

@@ -17,6 +17,9 @@ import {
   Laptop as LaptopIcon, 
   Server as ServerIcon, 
   Cpu as HubIcon,
+  Wifi as APIcon,
+  Radio as WirelessRouterIcon,
+  Cloud as CloudIcon,
   Trash2,
   Settings,
   Mail,
@@ -36,6 +39,7 @@ interface TopologyCanvasProps {
   cables: Cable[];
   packets: Packet[];
   mode: CanvasMode;
+  showPortLabels?: boolean;
   onUpdateDevicePosition: (id: string, x: number, y: number) => void;
   onSelectDevice: (device: NetworkDevice) => void;
   onConnectPorts: (fromDevId: string, fromIntId: string, toDevId: string, toIntId: string, cableType: CableType) => void;
@@ -51,6 +55,7 @@ export const TopologyCanvas: React.FC<TopologyCanvasProps> = ({
   cables,
   packets,
   mode,
+  showPortLabels = false,
   onUpdateDevicePosition,
   onSelectDevice,
   onConnectPorts,
@@ -62,6 +67,7 @@ export const TopologyCanvas: React.FC<TopologyCanvasProps> = ({
 }) => {
   const canvasRef = useRef<HTMLDivElement>(null);
   const [draggingDeviceId, setDraggingDeviceId] = useState<string | null>(null);
+  const [draggingCableId, setDraggingCableId] = useState<string | null>(null);
   const [dragOffset, setDragOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
 
   // Zoom & View States
@@ -78,6 +84,7 @@ export const TopologyCanvas: React.FC<TopologyCanvasProps> = ({
 
   // Wiring Selection State
   const [wiringSource, setWiringSource] = useState<{ deviceId: string; interfaceId: string } | null>(null);
+  const [selectedTargetPortId, setSelectedTargetPortId] = useState<string>('');
   const [wiringModal, setWiringModal] = useState<{
     fromDevice: NetworkDevice;
     fromInterface: DeviceInterface;
@@ -94,18 +101,23 @@ export const TopologyCanvas: React.FC<TopologyCanvasProps> = ({
 
   // Canvas Background Mouse Down Handler (for Canvas Panning)
   const handleCanvasMouseDown = (e: React.MouseEvent) => {
-    if (e.target === canvasRef.current || (e.target as HTMLElement).tagName === 'svg') {
+    const target = e.target as HTMLElement;
+    const isDeviceElement = target.closest('[data-device-id]');
+    const isCableHandle = target.closest('[data-cable-handle]');
+    
+    if (!isDeviceElement && !isCableHandle && !draggingCableId) {
       setIsPanning(true);
       setPanStart({ x: e.clientX - panOffset.x, y: e.clientY - panOffset.y });
     }
   };
 
-  // Mouse Wheel Zoom
+  // Direct Mouse Wheel Zooming
   const handleWheel = (e: React.WheelEvent) => {
-    if (e.ctrlKey || e.metaKey) {
-      e.preventDefault();
-      if (e.deltaY < 0) handleZoomIn();
-      else handleZoomOut();
+    e.preventDefault();
+    if (e.deltaY < 0) {
+      handleZoomIn();
+    } else {
+      handleZoomOut();
     }
   };
 
@@ -124,7 +136,27 @@ export const TopologyCanvas: React.FC<TopologyCanvasProps> = ({
 
     if (mode === 'connect') {
       // Open port selection for cable wiring
-      const availableIface = dev.interfaces.find(i => !i.connectedTo);
+      let availableIface = dev.interfaces.find(i => !i.connectedTo);
+
+      // For Access Points, Wireless Routers, & Hubs: dynamically auto-generate free ports
+      if (!availableIface || (dev.type === 'access-point' || dev.type === 'wireless-router')) {
+        if (!availableIface || dev.interfaces.every(i => i.connectedTo)) {
+          const nextPortNum = dev.interfaces.length;
+          const newWirelessIface: DeviceInterface = {
+            id: `wlan${nextPortNum}`,
+            name: `Wireless Port ${nextPortNum}`,
+            type: 'Wireless' as any,
+            ipAddress: '',
+            subnetMask: '',
+            macAddress: `00:50:56:${Math.floor(Math.random()*89+10)}:${Math.floor(Math.random()*89+10)}:${Math.floor(Math.random()*89+10)}`,
+            status: 'up',
+            connectedTo: null
+          };
+          dev.interfaces.push(newWirelessIface);
+          availableIface = newWirelessIface;
+        }
+      }
+
       if (!availableIface) {
         alert(`${dev.name} has no available free ports!`);
         return;
@@ -148,14 +180,35 @@ export const TopologyCanvas: React.FC<TopologyCanvasProps> = ({
     }
 
     // Default: Drag & Select
+    if (!canvasRef.current) return;
+    const canvasRect = canvasRef.current.getBoundingClientRect();
+    // Calculate cursor position relative to the scaled canvas origin
+    const canvasMouseX = (e.clientX - canvasRect.left - panOffset.x) / zoomLevel;
+    const canvasMouseY = (e.clientY - canvasRect.top - panOffset.y) / zoomLevel;
+
     setDraggingDeviceId(dev.id);
     setDragOffset({
-      x: e.clientX / zoomLevel - dev.x,
-      y: e.clientY / zoomLevel - dev.y
+      x: canvasMouseX - dev.x,
+      y: canvasMouseY - dev.y
     });
   };
 
   const handleMouseMove = (e: React.MouseEvent) => {
+    if (draggingCableId && canvasRef.current && onUpdateCable) {
+      const canvasRect = canvasRef.current.getBoundingClientRect();
+      const canvasMouseX = (e.clientX - canvasRect.left - panOffset.x) / zoomLevel;
+      const canvasMouseY = (e.clientY - canvasRect.top - panOffset.y) / zoomLevel;
+
+      const targetCable = cables.find(c => c.id === draggingCableId);
+      if (targetCable) {
+        onUpdateCable({
+          ...targetCable,
+          controlPoint: { x: Math.round(canvasMouseX), y: Math.round(canvasMouseY) }
+        });
+      }
+      return;
+    }
+
     if (isPanning) {
       setPanOffset({
         x: e.clientX - panStart.x,
@@ -166,13 +219,17 @@ export const TopologyCanvas: React.FC<TopologyCanvasProps> = ({
 
     if (!draggingDeviceId || !canvasRef.current) return;
     const canvasRect = canvasRef.current.getBoundingClientRect();
-    const newX = Math.max(20, Math.min(canvasRect.width / zoomLevel - 80, (e.clientX - canvasRect.left - panOffset.x) / zoomLevel - dragOffset.x));
-    const newY = Math.max(20, Math.min(canvasRect.height / zoomLevel - 80, (e.clientY - canvasRect.top - panOffset.y) / zoomLevel - dragOffset.y));
+    const canvasMouseX = (e.clientX - canvasRect.left - panOffset.x) / zoomLevel;
+    const canvasMouseY = (e.clientY - canvasRect.top - panOffset.y) / zoomLevel;
+
+    const newX = Math.max(10, canvasMouseX - dragOffset.x);
+    const newY = Math.max(10, canvasMouseY - dragOffset.y);
     onUpdateDevicePosition(draggingDeviceId, newX, newY);
   };
 
   const handleMouseUp = () => {
     setDraggingDeviceId(null);
+    setDraggingCableId(null);
     setIsPanning(false);
   };
 
@@ -183,6 +240,10 @@ export const TopologyCanvas: React.FC<TopologyCanvasProps> = ({
       case 'pc': return PCIcon;
       case 'laptop': return LaptopIcon;
       case 'server': return ServerIcon;
+      case 'access-point': return APIcon;
+      case 'wireless-router': return WirelessRouterIcon;
+      case 'cloud': return CloudIcon;
+      case 'hub': return HubIcon;
       default: return HubIcon;
     }
   };
@@ -194,6 +255,9 @@ export const TopologyCanvas: React.FC<TopologyCanvasProps> = ({
       case 'pc': return 'bg-purple-500/20 text-purple-400 border-purple-500/40';
       case 'laptop': return 'bg-pink-500/20 text-pink-400 border-pink-500/40';
       case 'server': return 'bg-amber-500/20 text-amber-400 border-amber-500/40';
+      case 'access-point': return 'bg-sky-500/20 text-sky-400 border-sky-500/40';
+      case 'wireless-router': return 'bg-indigo-500/20 text-indigo-400 border-indigo-500/40';
+      case 'cloud': return 'bg-cyan-500/20 text-cyan-400 border-cyan-500/40';
       default: return 'bg-emerald-500/20 text-emerald-400 border-emerald-500/40';
     }
   };
@@ -236,8 +300,8 @@ export const TopologyCanvas: React.FC<TopologyCanvasProps> = ({
     >
 
 
-      {/* Floating Bottom-Right Zoom & View Control Bar */}
-      <div className="absolute bottom-4 right-4 z-20 flex items-center space-x-2 bg-slate-900/90 backdrop-blur border border-slate-800 p-1.5 rounded-2xl shadow-2xl">
+      {/* Floating Zoom & View Control Bar */}
+      <div className="absolute bottom-4 right-4 z-30 flex items-center space-x-1.5 bg-slate-900/95 backdrop-blur-md border border-slate-700/80 p-1.5 rounded-2xl shadow-2xl">
         <button
           onClick={handleZoomOut}
           className="p-2 rounded-xl text-slate-300 hover:text-white hover:bg-slate-800 transition-colors"
@@ -248,7 +312,7 @@ export const TopologyCanvas: React.FC<TopologyCanvasProps> = ({
 
         <button
           onClick={handleResetZoom}
-          className="px-2.5 py-1 rounded-xl text-xs font-mono font-bold text-indigo-400 hover:bg-indigo-950/60 transition-colors"
+          className="px-2.5 py-1 rounded-xl text-xs font-mono font-extrabold text-indigo-400 hover:bg-indigo-950/60 transition-colors border border-indigo-500/20"
           title="Click to Reset Zoom & Pan (100%)"
         >
           {Math.round(zoomLevel * 100)}%
@@ -289,7 +353,7 @@ export const TopologyCanvas: React.FC<TopologyCanvasProps> = ({
         style={{ transform: `translate(${panOffset.x}px, ${panOffset.y}px) scale(${zoomLevel})` }}
       >
         {/* SVG Layer for Links & Packets */}
-        <svg className="absolute inset-0 w-full h-full pointer-events-none z-0">
+        <svg className="absolute inset-0 w-[5000px] h-[5000px] pointer-events-none z-0 overflow-visible">
           {/* Render Cables */}
           {cables.map(cable => {
             const fromDev = devices.find(d => d.id === cable.fromDeviceId);
@@ -317,13 +381,61 @@ export const TopologyCanvas: React.FC<TopologyCanvasProps> = ({
             const style = getCableStyle(cable.type);
             const strokeColor = cable.status === 'down' ? '#EF4444' : style.stroke;
 
-            const midX = (x1 + x2) / 2;
-            const midY = (y1 + y2) / 2;
+            // Calculate flexible curved Bezier path or manual control point path
+            const dx = x2 - x1;
+            const dy = y2 - y1;
+            const dist = Math.sqrt(dx * dx + dy * dy);
+
+            let pathD = '';
+            let midX = (x1 + x2) / 2;
+            let midY = (y1 + y2) / 2;
+            let led1X = x1 + dx * 0.22;
+            let led1Y = y1 + dy * 0.22;
+            let led2X = x1 + dx * 0.78;
+            let led2Y = y1 + dy * 0.78;
+
+            if (cable.controlPoint) {
+              // Manual Route Control Point (Quadratic Bezier)
+              midX = cable.controlPoint.x;
+              midY = cable.controlPoint.y;
+              pathD = `M ${x1} ${y1} Q ${midX} ${midY} ${x2} ${y2}`;
+
+              led1X = 0.5 * (0.5 * x1 + 0.5 * midX) + 0.5 * (0.5 * midX + 0.5 * x2);
+              led1Y = 0.5 * (0.5 * y1 + 0.5 * midY) + 0.5 * (0.5 * midY + 0.5 * y2);
+              led2X = led1X;
+              led2Y = led1Y;
+            } else {
+              // Automatic Smooth Dynamic Curve
+              const curveFactor = Math.min(50, Math.max(15, dist * 0.12));
+              const nx = -dy / (dist || 1);
+              const ny = dx / (dist || 1);
+
+              const cx1 = x1 + dx * 0.35 + nx * curveFactor;
+              const cy1 = y1 + dy * 0.35 + ny * curveFactor;
+              const cx2 = x1 + dx * 0.65 + nx * curveFactor;
+              const cy2 = y1 + dy * 0.65 + ny * curveFactor;
+
+              pathD = `M ${x1} ${y1} C ${cx1} ${cy1}, ${cx2} ${cy2}, ${x2} ${y2}`;
+
+              midX = x1 + dx * 0.5 + nx * (curveFactor * 0.75);
+              midY = y1 + dy * 0.5 + ny * (curveFactor * 0.75);
+
+              led1X = x1 + dx * 0.22 + nx * (curveFactor * 0.45);
+              led1Y = y1 + dy * 0.22 + ny * (curveFactor * 0.45);
+              led2X = x1 + dx * 0.78 + nx * (curveFactor * 0.45);
+              led2Y = y1 + dy * 0.78 + ny * (curveFactor * 0.45);
+            }
 
             const fromIface = fromDev.interfaces.find(i => i.id === cable.fromInterfaceId);
             const toIface = toDev.interfaces.find(i => i.id === cable.toInterfaceId);
             const fromPortName = fromIface ? fromIface.name : cable.fromInterfaceId;
             const toPortName = toIface ? toIface.name : cable.toInterfaceId;
+
+            const fromVlanTag = fromIface?.portMode === 'trunk' ? 'TRUNK' : `V${fromIface?.accessVlan || 1}`;
+            const toVlanTag = toIface?.portMode === 'trunk' ? 'TRUNK' : `V${toIface?.accessVlan || 1}`;
+            const isVlanMismatch = fromDev.type === 'switch' && toDev.type === 'switch' && 
+                                   fromIface?.portMode !== 'trunk' && toIface?.portMode !== 'trunk' && 
+                                   (fromIface?.accessVlan || 1) !== (toIface?.accessVlan || 1);
 
             return (
               <g 
@@ -338,44 +450,101 @@ export const TopologyCanvas: React.FC<TopologyCanvasProps> = ({
                   }
                 }}
               >
-                {/* Cable Line */}
-                <line
-                  x1={x1}
-                  y1={y1}
-                  x2={x2}
-                  y2={y2}
-                  stroke={strokeColor}
-                  strokeWidth={style.width}
-                  strokeDasharray={style.dash}
+                {/* Thick Invisible Click Target Area for Easy Selection */}
+                <path
+                  d={pathD}
+                  fill="none"
+                  stroke="transparent"
+                  strokeWidth={18}
+                />
+
+                {/* Flexible Curved Cable Path */}
+                <path
+                  d={pathD}
+                  fill="none"
+                  stroke={isVlanMismatch ? '#F59E0B' : strokeColor}
+                  strokeWidth={isVlanMismatch ? 3.5 : style.width}
+                  strokeDasharray={isVlanMismatch ? '6,3' : style.dash}
                   className="transition-all opacity-85 group-hover:opacity-100 group-hover:stroke-indigo-400 group-hover:stroke-4"
                 />
                 
-                {/* Link Status LEDs */}
-                <circle cx={x1 + (x2 - x1) * 0.28} cy={y1 + (y2 - y1) * 0.28} r={4} fill={cable.status === 'up' ? '#10B981' : '#EF4444'} className="animate-pulse" />
-                <circle cx={x1 + (x2 - x1) * 0.72} cy={y1 + (y2 - y1) * 0.72} r={4} fill={cable.status === 'up' ? '#10B981' : '#EF4444'} className="animate-pulse" />
+                {/* Link Status LEDs along Curved Cable */}
+                <circle cx={led1X} cy={led1Y} r={4} fill={isVlanMismatch ? '#F59E0B' : cable.status === 'up' ? '#10B981' : '#EF4444'} className="animate-pulse" />
+                <circle cx={led2X} cy={led2Y} r={4} fill={isVlanMismatch ? '#F59E0B' : cable.status === 'up' ? '#10B981' : '#EF4444'} className="animate-pulse" />
 
-                {/* Port Name Badges */}
-                <g transform={`translate(${x1 + (x2 - x1) * 0.32}, ${y1 + (y2 - y1) * 0.32 - 10})`}>
-                  <rect x="-35" y="-9" width="70" height="15" rx="4" fill="#090D16" stroke="#1E293B" strokeWidth="1" />
-                  <text x="0" y="2" textAnchor="middle" fill="#38BDF8" fontSize="8.5" fontWeight="bold" fontFamily="monospace">
-                    {fromPortName}
-                  </text>
+                {/* Interactive Drag-to-Bend Cable Route Handle */}
+                <g
+                  data-cable-handle="true"
+                  className="cursor-grab active:cursor-grabbing pointer-events-auto"
+                  onMouseDown={(e) => {
+                    e.stopPropagation();
+                    e.preventDefault();
+                    setIsPanning(false);
+                    setDraggingCableId(cable.id);
+                  }}
+                  onDoubleClick={(e) => {
+                    e.stopPropagation();
+                    if (onUpdateCable) {
+                      const { controlPoint, ...rest } = cable;
+                      onUpdateCable(rest);
+                    }
+                  }}
+                >
+                  <title>{isVlanMismatch ? `⚠️ VLAN Mismatch: ${fromDev.name} (${fromVlanTag}) vs ${toDev.name} (${toVlanTag}). Click to fix!` : 'Drag handle to manually curve/route cable (Double-click to reset curve)'}</title>
+                  <circle
+                    cx={midX}
+                    cy={midY}
+                    r={11}
+                    className={`transition-all ${
+                      isVlanMismatch
+                        ? 'fill-amber-500 stroke-white stroke-2 shadow-lg shadow-amber-500/50 scale-110 animate-bounce'
+                        : cable.controlPoint
+                        ? 'fill-cyan-400 stroke-white stroke-2 shadow-lg shadow-cyan-500/50 scale-110'
+                        : 'fill-indigo-500 stroke-white stroke-2 opacity-70 group-hover:opacity-100 hover:scale-125'
+                    }`}
+                  />
+                  <circle
+                    cx={midX}
+                    cy={midY}
+                    r={4}
+                    className="fill-white pointer-events-none"
+                  />
                 </g>
 
-                <g transform={`translate(${x1 + (x2 - x1) * 0.68}, ${y1 + (y2 - y1) * 0.68 - 10})`}>
-                  <rect x="-35" y="-9" width="70" height="15" rx="4" fill="#090D16" stroke="#1E293B" strokeWidth="1" />
-                  <text x="0" y="2" textAnchor="middle" fill="#38BDF8" fontSize="8.5" fontWeight="bold" fontFamily="monospace">
-                    {toPortName}
-                  </text>
+                {/* VLAN Mismatch Alert Banner on Canvas Cable */}
+                {isVlanMismatch && (
+                  <g transform={`translate(${midX}, ${midY - 18})`} className="pointer-events-none">
+                    <rect x="-60" y="-9" width="120" height="17" rx="5" fill="#78350F" stroke="#F59E0B" strokeWidth="1.5" />
+                    <text x="0" y="3" textAnchor="middle" fill="#FDE68A" fontSize="9" fontWeight="extrabold" fontFamily="sans-serif">
+                      ⚠️ VLAN Mismatch ({fromVlanTag} ≠ {toVlanTag})
+                    </text>
+                  </g>
+                )}
+
+                {/* Port Name & VLAN Badges (Visible on hover/active or when port labels enabled) */}
+                <g className={showPortLabels ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 transition-opacity'}>
+                  <g transform={`translate(${led1X}, ${led1Y - 12})`}>
+                    <rect x="-42" y="-9" width="84" height="16" rx="4" fill="#090D16" stroke="#1E293B" strokeWidth="1" />
+                    <text x="0" y="2" textAnchor="middle" fill="#38BDF8" fontSize="8.5" fontWeight="bold" fontFamily="monospace">
+                      {fromPortName} ({fromVlanTag})
+                    </text>
+                  </g>
+
+                  <g transform={`translate(${led2X}, ${led2Y - 12})`}>
+                    <rect x="-42" y="-9" width="84" height="16" rx="4" fill="#090D16" stroke="#1E293B" strokeWidth="1" />
+                    <text x="0" y="2" textAnchor="middle" fill="#38BDF8" fontSize="8.5" fontWeight="bold" fontFamily="monospace">
+                      {toPortName} ({toVlanTag})
+                    </text>
+                  </g>
                 </g>
 
-                {/* Middle Cable Type Badge (Toggleable) */}
+                {/* Middle Cable Type Badge (Visible on hover for clean uncluttered layout) */}
                 {showCableLabels && (
-                  <g transform={`translate(${midX}, ${midY})`}>
+                  <g transform={`translate(${midX}, ${midY})`} className="opacity-0 group-hover:opacity-100 transition-opacity">
                     <rect
-                      x={-45}
+                      x={-40}
                       y={-9}
-                      width={90}
+                      width={80}
                       height={18}
                       rx={9}
                       fill="#090D16"
@@ -411,10 +580,30 @@ export const TopologyCanvas: React.FC<TopologyCanvasProps> = ({
             const devB = devices.find(d => d.id === nextHop.deviceId);
             if (!devA || !devB) return null;
 
-            // Compute interpolated packet position along line
-            const ratio = (pkt.progressPercent || 0) / 100;
-            const px = (devA.x + 32) + ((devB.x + 32) - (devA.x + 32)) * ratio;
-            const py = (devA.y + 32) + ((devB.y + 32) - (devA.y + 32)) * ratio;
+            // Compute interpolated packet position along flexible Bezier curve
+            const t = (pkt.progressPercent || 0) / 100;
+            const ax = devA.x + 32;
+            const ay = devA.y + 32;
+            const bx = devB.x + 32;
+            const by = devB.y + 32;
+
+            const dx = bx - ax;
+            const dy = by - ay;
+            const dist = Math.sqrt(dx * dx + dy * dy);
+
+            const curveFactor = Math.min(50, Math.max(15, dist * 0.12));
+            const nx = -dy / (dist || 1);
+            const ny = dx / (dist || 1);
+
+            const cx1 = ax + dx * 0.35 + nx * curveFactor;
+            const cy1 = ay + dy * 0.35 + ny * curveFactor;
+            const cx2 = ax + dx * 0.65 + nx * curveFactor;
+            const cy2 = ay + dy * 0.65 + ny * curveFactor;
+
+            // Cubic Bezier interpolation: (1-t)^3 A + 3(1-t)^2 t C1 + 3(1-t) t^2 C2 + t^3 B
+            const u = 1 - t;
+            const px = u * u * u * ax + 3 * u * u * t * cx1 + 3 * u * t * t * cx2 + t * t * t * bx;
+            const py = u * u * u * ay + 3 * u * u * t * cy1 + 3 * u * t * t * cy2 + t * t * t * by;
 
             return (
               <g key={pkt.id} transform={`translate(${px}, ${py})`}>
@@ -436,6 +625,7 @@ export const TopologyCanvas: React.FC<TopologyCanvasProps> = ({
           return (
             <div
               key={dev.id}
+              data-device-id={dev.id}
               onMouseDown={(e) => handleMouseDown(e, dev)}
               onDoubleClick={() => onSelectDevice(dev)}
               style={{ left: `${dev.x}px`, top: `${dev.y}px` }}
@@ -446,39 +636,26 @@ export const TopologyCanvas: React.FC<TopologyCanvasProps> = ({
             >
               {/* Compact Sleek Icon Halo Container */}
               <div 
-                className={`w-16 h-16 rounded-2xl bg-slate-900/95 backdrop-blur-md border flex items-center justify-center shadow-2xl transition-all relative ${
+                className={`w-14 h-14 rounded-2xl bg-slate-900/95 backdrop-blur-md border flex items-center justify-center shadow-2xl transition-all relative ${
                   isSelectedForWire 
                     ? 'border-cyan-400 ring-4 ring-cyan-500/40 shadow-cyan-500/20' 
                     : 'border-slate-800 hover:border-indigo-500/80 hover:shadow-indigo-500/20'
                 }`}
               >
-                <div className="w-10 h-10 rounded-xl bg-slate-800/90 flex items-center justify-center border border-slate-700 group-hover:border-indigo-500/50 transition-colors">
-                  <Icon className="w-5 h-5 text-indigo-400 group-hover:text-indigo-300" />
-                </div>
+                <Icon className="w-6 h-6 text-indigo-400 group-hover:text-indigo-300 transition-colors" />
 
                 {/* Status Dot */}
                 <span className="absolute top-1 right-1 w-2.5 h-2.5 rounded-full bg-emerald-500 border border-slate-950 animate-pulse" />
               </div>
 
-              {/* Outside Labels Box (Unblocked & Readable) */}
+              {/* Outside Label Box */}
               <div className="mt-1.5 flex flex-col items-center max-w-[130px] pointer-events-none">
                 <span className="text-xs font-extrabold text-slate-100 truncate w-full text-center tracking-tight bg-slate-950/80 px-2 py-0.5 rounded-md border border-slate-800/80 shadow">
                   {dev.name}
                 </span>
-
-                <span className="text-[9.5px] font-mono text-slate-400 truncate w-full text-center mt-0.5" title={activeIface?.ipAddress || dev.model}>
-                  {dev.model ? dev.model.replace(/\s*\[.*\]/, '') : ipLabel}
+                <span className="text-[9.5px] font-mono text-slate-400 truncate w-full text-center mt-0.5">
+                  {ipLabel}
                 </span>
-
-                <div className={`mt-0.5 text-[8px] font-extrabold uppercase tracking-wider px-2 py-0.5 rounded-full border shadow-sm ${
-                  dev.type === 'switch' && dev.switchMode === 'layer3'
-                    ? 'bg-emerald-950 text-emerald-300 border-emerald-500/50'
-                    : getDeviceBadgeColor(dev.type)
-                }`}>
-                  {dev.type === 'switch' 
-                    ? (dev.switchMode === 'layer3' ? 'L3 SWITCH' : 'L2 SWITCH') 
-                    : dev.type}
-                </div>
               </div>
 
               {/* Delete Hover Action */}
@@ -605,49 +782,83 @@ export const TopologyCanvas: React.FC<TopologyCanvasProps> = ({
 
               <div>
                 <label className="text-xs text-slate-400 block mb-1">
-                  {wiringModal.toDevice.name} Target Port:
+                  {wiringModal.toDevice.name} Target Port (Scroll to select):
                 </label>
-                <select
-                  id="targetPortSelect"
-                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500 font-mono"
-                >
-                  {wiringModal.toDevice.interfaces
-                    .filter(i => !i.connectedTo)
-                    .map(i => (
-                      <option key={i.id} value={i.id}>
-                        {i.name} ({i.id})
-                      </option>
-                    ))}
-                </select>
+                {(() => {
+                  let freePorts = wiringModal.toDevice.interfaces.filter(i => !i.connectedTo);
+                  if (freePorts.length === 0 && (wiringModal.toDevice.type === 'access-point' || wiringModal.toDevice.type === 'wireless-router')) {
+                    const nextPortNum = wiringModal.toDevice.interfaces.length;
+                    const newWirelessIface: DeviceInterface = {
+                      id: `wlan${nextPortNum}`,
+                      name: `Wireless Port ${nextPortNum}`,
+                      type: 'Wireless' as any,
+                      ipAddress: '',
+                      subnetMask: '',
+                      macAddress: `00:50:56:${Math.floor(Math.random()*89+10)}:${Math.floor(Math.random()*89+10)}:${Math.floor(Math.random()*89+10)}`,
+                      status: 'up',
+                      connectedTo: null
+                    };
+                    wiringModal.toDevice.interfaces.push(newWirelessIface);
+                    freePorts = [newWirelessIface];
+                  }
+
+                  const activePortId = selectedTargetPortId || freePorts[0]?.id;
+
+                  return (
+                    <div className="max-h-40 overflow-y-auto bg-slate-950 border border-slate-800 rounded-xl p-1.5 space-y-1 font-mono text-xs shadow-inner scrollbar-thin scrollbar-thumb-slate-700 scrollbar-track-slate-900">
+                      {freePorts.map((i) => {
+                        const isSelected = activePortId === i.id;
+                        return (
+                          <button
+                            key={i.id}
+                            type="button"
+                            onClick={() => setSelectedTargetPortId(i.id)}
+                            className={`w-full text-left px-3 py-1.5 rounded-lg flex items-center justify-between transition-colors ${
+                              isSelected ? 'bg-indigo-600 text-white font-bold shadow' : 'text-slate-300 hover:bg-slate-900 hover:text-white'
+                            }`}
+                          >
+                            <span>{i.name} ({i.id})</span>
+                            <span className="text-[10px] opacity-75">{i.type || 'Ethernet'}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  );
+                })()}
               </div>
 
               <div>
                 <label className="text-xs text-slate-400 block mb-1">Cable Connection Type:</label>
                 <select
                   id="cableTypeSelect"
-                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500 font-medium"
+                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-indigo-300 focus:outline-none focus:ring-2 focus:ring-indigo-500 font-medium"
                 >
                   <option value="auto">⚡ Automatically Choose Connection</option>
                   <option value="straight">⬛ Copper Straight-Through</option>
-                  <option value="cross">🏁 Copper Cross-Over</option>
-                  <option value="fiber">🟨 Fiber Optic</option>
+                  <option value="cross">🏁 Copper Crossover</option>
+                  <option value="cross">⚡ Switch-to-Switch Trunk (Copper Crossover)</option>
+                  <option value="fiber">🟨 Fiber Optic Link</option>
                   <option value="console">🟦 Console Cable</option>
                   <option value="serial">🔴 Serial DCE/DTE</option>
-                  <option value="coaxial">🌐 Coaxial Cable</option>
+                  <option value="coaxial">🌐 Coaxial / Wireless</option>
                 </select>
               </div>
             </div>
 
             <div className="flex justify-end space-x-2 pt-2">
               <button
-                onClick={() => setWiringModal(null)}
+                onClick={() => {
+                  setWiringModal(null);
+                  setSelectedTargetPortId('');
+                }}
                 className="px-4 py-2 rounded-xl text-xs text-slate-400 hover:bg-slate-800"
               >
                 Cancel
               </button>
               <button
                 onClick={() => {
-                  const targetIntId = (document.getElementById('targetPortSelect') as HTMLSelectElement).value;
+                  const freePorts = wiringModal.toDevice.interfaces.filter(i => !i.connectedTo);
+                  const targetIntId = selectedTargetPortId || freePorts[0]?.id;
                   const cableType = (document.getElementById('cableTypeSelect') as HTMLSelectElement).value as CableType;
                   if (targetIntId) {
                     onConnectPorts(
@@ -659,6 +870,7 @@ export const TopologyCanvas: React.FC<TopologyCanvasProps> = ({
                     );
                   }
                   setWiringModal(null);
+                  setSelectedTargetPortId('');
                 }}
                 className="px-4 py-2 rounded-xl text-xs font-semibold bg-cyan-600 hover:bg-cyan-500 text-white shadow-lg shadow-cyan-600/30"
               >
